@@ -294,6 +294,17 @@ def test_a_second_prepare_never_overwrites_the_first(repo: Repo) -> None:
     assert first.request_path.read_bytes() == first_bytes
 
 
+def test_a_request_without_its_manifest_is_still_never_overwritten(repo: Repo) -> None:
+    """A request file left behind without a manifest (an interrupted run) is kept as is."""
+    stray = repo.root / ".llmcrossreview/requests/REVIEW_ABC-101_c1_r1_claude-codex.request.md"
+    stray.parent.mkdir(parents=True)
+    stray.write_text("left behind\n")
+    result = repo.prepare(no_verify=True)
+    assert result.request_path.name == "REVIEW_ABC-101_c1_r1_claude-codex-2.request.md"
+    assert stray.read_text() == "left behind\n"
+    assert not (stray.parent / "REVIEW_ABC-101_c1_r1_claude-codex.manifest.json").exists()
+
+
 def test_the_author_text_reaches_the_request_verbatim(repo: Repo) -> None:
     text = "We kept one file.\n\n- A TODO in prose is fine.\n- `<!-- not a marker -->` too."
     author_path = repo.author(fill={"decisions": text})
