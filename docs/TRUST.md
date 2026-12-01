@@ -17,6 +17,11 @@ common directory, so all worktrees of a clone share it. **Any change to the exec
 produces a different digest, which is not trusted**, so gates refuse to run until you approve
 again. Going back to an earlier config also needs approval again.
 
+## Approval of paid and hard-to-undo actions
+
+`trust` covers gates. Sending a paid review and reassigning locked roles need their own
+approval, each time, bound to the exact inputs. See `docs/REVIEW.md`.
+
 ## Limits
 
 - **Trust covers command strings, not what they execute.** Approving `["make", "test"]`

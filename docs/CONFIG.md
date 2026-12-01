@@ -84,7 +84,28 @@ when = { path_exists = "frontend/package.json" }   # otherwise SKIPPED, never a 
 
 [policy]
 watch_paths = ["Makefile", "pyproject.toml", "frontend/package.json"]
+
+[reviewer.codex]                      # all optional
+model = "gpt-6.2-sol"                 # else `model` in your Codex config
+effort = "high"                       # else `model_reasoning_effort`, else the model's default
+timeout_s = 1800                      # default 1800
+readable_ignored = [".venv"]          # the only ignored or untracked paths it may read
+
+[merge]
+post_approval_paths = ["CHANGELOG.md", "docs/handoff/"]   # may change after an approval
 ```
+
+## Reviewer and merge settings
+
+`readable_ignored` widens what the reviewer can read, so it comes from the policy ref and is
+shown when you approve a run. Each entry is a file or directory, matched against what git
+lists. An entry inside a directory git sees as wholly untracked is refused, as is anything
+that would expose the artifact directory. Built-in secret names stay denied inside it.
+
+`post_approval_paths` entries are an exact file, or `dir/` for everything under a directory.
+There are no patterns. An entry may not cover the config, the context or conventions files, a
+watched path, or the spec: the item's status cell in the CSV backlog is the only part of the
+spec that may change after approval. See `docs/REVIEW.md`.
 
 ## Brief provider
 

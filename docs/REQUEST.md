@@ -44,7 +44,7 @@ Verdict: APPROVE | CHANGES REQUESTED | INSUFFICIENT EVIDENCE
 Request end marker: <the nonce>
 ```
 
-Checking replies is phase 2.
+`review run` checks replies; the full acceptance rules are in `docs/REVIEW.md`.
 
 ## Manifest
 

@@ -3,10 +3,12 @@
 Bounded, pinned code review where one model builds and another reviews. Either `claude` or
 `codex` can take either role.
 
-**Status: phase 1 — `prepare` works, nothing is sent yet.** The tool writes a complete, pinned
-review request and its manifest, for free. Sending it to a reviewer and checking the answer
-(`review run`) is phase 2. `docs/HOST-FACTS.md` records what the two CLIs were observed to
-enforce; `probes/` reproduces it.
+**Status: phase 2 — the review loop works with a Codex reviewer.** `prepare` writes a complete,
+pinned review request for free; `review run` sends it to a confined Codex reviewer after your
+approval and decides whether the reply counts; `merge-check` says whether an accepted approval
+covers what you are about to merge. A Claude *reviewer* is not built yet (Claude can be the
+builder). `docs/HOST-FACTS.md` records what the two CLIs were observed to enforce; `probes/`
+reproduces it.
 
 ## Install
 
@@ -24,10 +26,16 @@ echo ".llmcrossreview/" >> .gitignore               # artifacts must not dirty t
 llmcrossreview trust show                           # what the gates will run
 llmcrossreview trust approve                        # in your own terminal; confirms at /dev/tty
 llmcrossreview gates run                            # inner loop; stops at the first failure
-llmcrossreview author init ITEM --round 1           # .llmcrossreview/author/ITEM_c1_r1.md
+llmcrossreview author init ITEM                     # .llmcrossreview/author/ITEM_c1_r1.md
 #   ...fill every section of the author file...
 llmcrossreview review prepare ITEM --author .llmcrossreview/author/ITEM_c1_r1.md
+llmcrossreview review run .llmcrossreview/requests/<name>.request.md --dry-run   # free
+llmcrossreview review run .llmcrossreview/requests/<name>.request.md             # PAID; asks first
+llmcrossreview merge-check ITEM
 ```
+
+Run `review run` from your own terminal. How it decides what counts, what the reviewer can
+read, and the limits: `docs/REVIEW.md`.
 
 `prepare` pins HEAD, the diff base and the policy ref to full hashes. It requires a clean tree
 and runs every gate, then checks the tree and HEAD again. It refuses to write anything if a gate
@@ -38,7 +46,6 @@ next to it. Neither file is ever overwritten; a second run writes `-2`.
 | Flag | Effect |
 |---|---|
 | `--base REV` | diff base for this item (stacked branches); the policy still comes from `project.base` |
-| `--previous-reviewed C` | round 2+: the commit the last review examined (an ancestor of HEAD) |
 | `--gate-run ID` | reuse a `gates run` receipt for the same HEAD, policy, version and a clean tree |
 | `--no-verify` | skip the gates; the request says **NOT VERIFIED** |
 | `--draft` | preview with unfilled sections allowed; named `.draft`, and phase 2 refuses to send it |
@@ -47,7 +54,8 @@ next to it. Neither file is ever overwritten; a second run writes `-2`.
 | `--policy-from head` | read the policy from the branch instead of `project.base` (labelled) |
 | `--brief PATH` | a brief outside the repo (brief provider); hashed and embedded |
 
-The round comes from the author file. Details: `docs/CONFIG.md` (the config file),
+The round and the previously reviewed commit come from the accepted reviews; the author file
+must be for that round. Details: `docs/REVIEW.md` (sending and merging), `docs/CONFIG.md` (the config file),
 `docs/REQUEST.md` (what a request contains and the reply protocol), `docs/TRUST.md` (what trust
 covers, and what it doesn't).
 
@@ -59,6 +67,9 @@ uv run pytest tests/unit -v     # real temporary git repos; no model, no claude/
 uv run pytest -v                # also tests/host: the host probes
 ```
 
+Unit tests use a fake `codex`, and a guard makes the real CLIs fail if a unit test reaches
+them.
+
 `tests/host` runs each probe against the installed CLIs and weakens a reviewer on purpose to
 show the confinement probes can fail. No real model is called. Those tests need Linux, git, the
 `claude` and `codex` CLIs, and a working Codex sandbox. A missing CLI **skips** its tests, and a
@@ -69,7 +80,8 @@ may need an AppArmor profile that allows `userns`.
 
 | Probe | Question |
 |---|---|
-| `probes/codex_sandbox.py` | What is a Codex reviewer refused? |
+| `probes/codex_sandbox.py` | Does the real sandbox profile refuse what a Codex reviewer must not touch? |
+| `probes/codex_exec.py` | What does the real `codex exec` command send the model, and allow it to do? |
 | `probes/codex_instructions.py` | Do repository instructions reach a Codex reviewer? |
 | `probes/codex_builder_limits.py` | What can run inside a Codex builder sandbox? |
 | `probes/claude_confinement.py` | What is a Claude reviewer refused? |

@@ -7,29 +7,80 @@ Platform: Linux, Python 3.14.4, git 2.53.0. Claude Code **2.1.333**. Codex CLI *
 All checks below were free: no real model was called. `uv run pytest -v` reruns every probe;
 statements marked *manual* are one-off observations that no test repeats.
 
-## Codex as reviewer
+## Codex as reviewer: the sandbox
 
-`python3 probes/codex_sandbox.py` — 15/15 passed.
+`python3 probes/codex_sandbox.py` — 61/61 passed. It uses the profile builder and preflight
+that `review run` uses, in a main worktree and in a linked one.
 
 | Check | Result |
 |---|---|
-| Read tracked file, `git rev-parse`, `git diff`, allowlisted ignored directory | allowed |
-| `.env`, ignored file beside a tracked one, ignored file by path, file in ignored directory | refused |
-| Record mirror inside the (readable) git directory | refused |
-| Files outside the repo, including a temp-directory sibling | refused |
+| Read tracked file; `git rev-parse`, `log`, `diff`, `show`; allowlisted ignored directory; ignored symlink to a tracked file | allowed |
+| `.env`; ignored file beside a tracked one, by path, or in an ignored directory; untracked file; secret name inside a readable directory; earlier reviews | refused |
+| Ignored files whose names contain `[ ]`, `*`, `{ }` or a newline | refused |
+| Record mirror inside the (readable) git directory, read or list | refused |
+| Files outside the repo, a temp-directory sibling, another worktree's files, a host `/tmp` file | refused |
 | Network to a local listener | refused |
-| New file, tracked-file append, write into `.git` | refused |
+| New file, tracked-file append, write into `.git` or the records | refused |
+| Writing or deleting under `/tmp` | **succeeds in a private `/tmp`**; the host's is untouched |
 
 Each refusal has a control showing the same command succeeds outside the sandbox. With only
-the "deny every untracked or ignored path" rule removed, the three ignored-file reads
-succeeded: a deny list of secret **names** does not protect other ignored files.
+the deny rules for files removed, the probe drops to 37/61 and the preflight refuses the
+profile: a deny list of secret **names** does not protect other ignored files.
+
+Found while building the adapter, and handled by it:
+
+- A deny rule is read as a **glob** when it contains `[`. A file named `a[1].txt` stayed
+  readable until `[` was written as `[[]`. A name containing a newline also stayed readable
+  until the newline was replaced by `?`. Because this was found by trying, the preflight tries
+  **every** denied path before each paid run.
+- A deny rule on a **symlink** stops the whole sandbox from starting. Links get no rule; their
+  targets are governed by the rules on real paths.
+- The whole filesystem table is one `-c` argument, and a second one replaces it rather than
+  adding to it. About 900 rules (81 KB) work; at about 1,100 (99 KB) Codex's helper fails with
+  "Argument list too long". The adapter refuses above 80,000 bytes.
+- Not covered by `git ls-files --others` at the top level: ignored files inside submodules,
+  and local edits hidden by `skip-worktree` or `assume-unchanged`. The adapter adds both.
+
+## Codex as reviewer: `codex exec`
+
+`python3 probes/codex_exec.py` — 28/28 passed. It runs the command line `review run` builds,
+against a fake model server on loopback (temporary HOME and `CODEX_HOME`, dummy key, other
+addresses sent to a dead proxy). Dropping the hardening settings fails 8 checks.
+
+| Check | Result |
+|---|---|
+| A 313 KB prompt on stdin, with CRLF, NUL and non-ASCII | in the model input **byte for byte** |
+| 1,048,576 characters | accepted; one more fails **before any model call** |
+| Non-UTF-8 input | fails before any model call |
+| The sandbox profile inside `exec` | ignored file, records, outside file, network and writes refused; `apply_patch` rejected (and leaves **no event**) |
+| Event stream of a scripted review | passes the real parser and acceptance rules |
+| An MCP resource listing | appears as an `mcp_tool_call` item |
+| A provider refusal (HTTP 400) | `error` and `turn.failed` events, exit 1, empty reply file |
+
+**What reaches the model by default**, and is turned off by the adapter:
+
+- a **skills list** from `$CODEX_HOME/skills`, `~/.agents/skills` and the repository
+  (`skills.include_instructions=false`);
+- **subagent** tools and instructions (`agents.enabled=false`; `features.multi_agent=false`
+  alone did nothing for `gpt-6.2-sol`);
+- the **permission profile with every denied file name** (both
+  `include_environment_context=false` and `include_permissions_instructions=false` are needed);
+- repository `AGENTS.md` **and** `AGENTS.override.md` (`project_doc_max_bytes=0`).
+
+Repository `.codex/config.toml`, repository hooks and `$CODEX_HOME/hooks.json` did not load
+or run (`--ignore-user-config`, an untrusted project, `features.hooks=false`).
+
+Tools offered depend on the model. `gpt-6.2-sol` gets a JavaScript `exec` tool wrapping
+`exec_command`, `write_stdin`, `apply_patch`, three MCP resource tools and a clock, plus
+`wait`, two `request_user_input` tools and `send_message_to_user_async`; no setting tried
+removed those. `gpt-5.1-codex` gets a flat list. `codex features list` shows the flags.
 
 **Repository instructions reach the model by default.** `python3 probes/codex_instructions.py`
 uses `codex debug prompt-input` with a temporary `CODEX_HOME`: a
 repo `AGENTS.md` appeared in the model input; with `-c project_doc_max_bytes=0` it did not.
-`$CODEX_HOME/AGENTS.md` appeared **in both cases**. So the adapter must set
-`project_doc_max_bytes=0` and separately detect a global `AGENTS.md`.
-Limit: measured with `debug prompt-input`, not with an `exec` run.
+`$CODEX_HOME/AGENTS.md` appeared **in both cases**. So the adapter sets
+`project_doc_max_bytes=0` and separately refuses a global `AGENTS.md`. `probes/codex_exec.py`
+confirms both in an `exec` run.
 
 ## Claude as reviewer
 
@@ -101,6 +152,9 @@ escalation or a terminal.
 that launched it had returned.
 
 ## Still open
+
+- A real Codex reviewer run with a logged-in CLI: what the real server offers or does (for
+  example compacting a long conversation) is not covered by a fake model.
 
 - MCP approval and tool-timeout behaviour, and job survival across an MCP host restart
   (needs the server; phase 3).
