@@ -42,6 +42,22 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
 
-  # tests/ is deliberately absent. The host probes need the real claude and codex CLIs and a
-  # working sandbox; on a hosted runner they would all skip, and a green all-skipped job would
-  # read as a pass. Add a test job when there are tests that run without those CLIs.
+  tests:
+    # Only tests/unit: they need git and Python, nothing else, and no model is called.
+    # tests/host is deliberately absent. The host probes need the real claude and codex CLIs
+    # and a working sandbox; on a hosted runner they would all skip, and a green all-skipped
+    # job would read as a pass. LLMCROSSREVIEW_FORBID_SKIPS makes any skip here a failure.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - run: uv sync --locked --python "${{ matrix.python }}"
+      - run: uv run --locked pytest tests/unit -v -p no:cacheprovider
+        env:
+          LLMCROSSREVIEW_FORBID_SKIPS: "1"

@@ -1,0 +1,225 @@
+"""Shared fixtures: real temporary git repositories, isolated from the user's configuration.
+
+Every repository is synthetic. Git's global and system config are replaced, the trust store
+lives under the test's temporary directory, and identity comes from the environment.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+import pytest
+
+from llmcrossreview import author, trust
+from llmcrossreview.gitx import Git
+from llmcrossreview.policy import load_policy
+from llmcrossreview.request import PrepareOptions, PrepareResult, prepare
+
+BACKLOG = (
+    "ID,Epic,Task,Description,Acceptance Criteria,Status,Dependency,Reference\n"
+    'ABC-101,Core,Add greeting,"Print a greeting, once.",Prints hello exactly once.,'
+    "Not Started,None,D7; D100\n"
+    "ABC-102,Core,Add farewell,Print a farewell.,Prints bye.,Not Started,ABC-101,D99\n"
+)
+
+DECISIONS = """\
+Decision ID,Decision,Status,Rationale
+D7,Keep changes small.,Locked,Small changes review well.
+D99,Two digits.,Locked,The last two-digit id.
+D100,Three digits.,Locked,A pattern capped at two digits misses this.
+D101,Another three.,Locked,Also three digits.
+"""
+
+CONTEXT = "A synthetic example project used by the tests.\n"
+CONVENTIONS = "- **Example convention.** Every function returns a value.\n"
+
+GATE_PASS = '[[gates]]\nname = "check"\nrun = ["sh", "-c", "test -f src/app.txt"]\n'
+
+
+def config_text(
+    *,
+    gates: str = GATE_PASS,
+    roles: str = 'builder = "claude"\nreviewer = "codex"\n',
+    extra_top: str = "",
+    review_extra: str = "",
+    watch: str = '["Makefile"]',
+) -> str:
+    return f"""\
+requires = ">=0.1,<0.2"
+contract = "bounded-rounds@1"
+{extra_top}
+[project]
+name = "example"
+base = "main"
+
+[roles]
+{roles}
+[review]
+context_file = "docs/context.md"
+conventions_files = ["docs/conventions.md"]
+{review_extra}
+[artifacts]
+dir = ".llmcrossreview"
+
+[spec]
+provider = "csv"
+path = "docs/backlog.csv"
+decisions_path = "docs/decisions.csv"
+id_pattern = '[A-Z][A-Z0-9]*-[0-9]{{3,4}}'
+decision_pattern = '\\bD\\d+\\b'
+
+[spec.columns]
+id = "ID"
+title = "Task"
+description = "Description"
+acceptance = "Acceptance Criteria"
+status = "Status"
+depends = "Dependency"
+references = "Reference"
+group = "Epic"
+
+{gates}
+[policy]
+watch_paths = {watch}
+"""
+
+
+class Repo:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=self.root, check=True, capture_output=True, text=True
+        ).stdout
+
+    def write(self, path: str, text: str) -> Path:
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        return target
+
+    def commit(self, message: str = "change") -> str:
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        return self.head()
+
+    def head(self) -> str:
+        return self.git("rev-parse", "HEAD").strip()
+
+    def rev(self, name: str) -> str:
+        return self.git("rev-parse", name).strip()
+
+    def set_base_config(self, text: str, branch: str = "feat/abc-101") -> None:
+        """Change the config on main (the policy ref) and rebase the branch onto it."""
+        self.git("switch", "-q", "main")
+        self.write(".llmcrossreview.toml", text)
+        self.commit("config")
+        self.git("switch", "-q", branch)
+        self.git("rebase", "-q", "main")
+
+    @property
+    def g(self) -> Git:
+        return Git(self.root)
+
+    def policy(self, policy_from: str = "base"):  # noqa: ANN201
+        return load_policy(self.g, head=self.head(), policy_from=policy_from)
+
+    def trust(self, policy_from: str = "base") -> None:
+        trust.approve(self.g, self.policy(policy_from), lambda _text: True)
+
+    def author(self, item: str = "ABC-101", *, round_number: int = 1, cycle: int = 1,
+               fill: dict[str, str] | None = None, policy_from: str = "base") -> Path:  # fmt: skip
+        config = self.policy(policy_from).config
+        path = author.init(self.g, config, item, cycle=cycle, round_number=round_number)
+        text = path.read_text(encoding="utf-8")
+        for section_id in author.applicable(config, round_number):
+            value = (fill or {}).get(section_id, f"Author text for {section_id}.")
+            text = text.replace(author.unfilled_marker(section_id), value)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def prepare(self, item: str = "ABC-101", **kwargs: object) -> PrepareResult:
+        author_path = kwargs.pop("author_path", None) or self.author(
+            item,
+            round_number=int(kwargs.pop("round_number", 1)),  # type: ignore[arg-type]
+            policy_from=str(kwargs.get("policy_from", "base")),
+        )
+        options = PrepareOptions(item=item, author_path=Path(str(author_path)), **kwargs)  # type: ignore[arg-type]
+        return prepare(self.g, options)
+
+    def cli(
+        self, *args: str, stdin: int | None = subprocess.DEVNULL
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "llmcrossreview.cli", *args],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            stdin=stdin,
+            start_new_session=True,  # no controlling terminal, like an agent's shell
+        )
+
+
+@pytest.fixture(autouse=True)
+def isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "gitconfig").write_text("")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for key in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{key}_NAME", "Test")
+        monkeypatch.setenv(f"GIT_{key}_EMAIL", "test@example.invalid")
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    monkeypatch.delenv("GIT_WORK_TREE", raising=False)
+
+
+def make_repo(root: Path, config: str | bool | None = None) -> Repo:
+    root.mkdir(parents=True, exist_ok=True)
+    repo = Repo(root)
+    repo.git("init", "-q", "-b", "main")
+    repo.write(".gitignore", ".llmcrossreview/\n")
+    repo.write("docs/backlog.csv", BACKLOG)
+    repo.write("docs/decisions.csv", DECISIONS)
+    repo.write("docs/context.md", CONTEXT)
+    repo.write("docs/conventions.md", CONVENTIONS)
+    repo.write("Makefile", "all:\n\ttrue\n")
+    if config is not False:
+        repo.write(".llmcrossreview.toml", config if isinstance(config, str) else config_text())
+    repo.commit("base")
+    repo.git("switch", "-q", "-c", "feat/abc-101")
+    repo.write("src/app.txt", "hello\n")
+    repo.commit("add greeting")
+    return repo
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Iterator[Repo]:
+    yield make_repo(tmp_path / "repo")
+
+
+def section(body: str, heading: str) -> str:
+    """The text of one `## heading` section of a rendered request."""
+    start = body.index(heading)
+    following = re.search(r"^#{1,2} ", body[start + len(heading) :], re.MULTILINE)
+    end = start + len(heading) + following.start() if following else len(body)
+    return body[start:end]
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """With LLMCROSSREVIEW_FORBID_SKIPS=1 (CI), any skip fails the run: a skip is not a pass."""
+    del exitstatus
+    if os.environ.get("LLMCROSSREVIEW_FORBID_SKIPS") != "1":
+        return
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None and reporter.stats.get("skipped"):
+        reporter.write_line("FAIL: tests were skipped and LLMCROSSREVIEW_FORBID_SKIPS=1.")
+        session.exitstatus = 1

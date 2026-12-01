@@ -14,7 +14,7 @@ import sys
 
 import pytest
 
-PROBES = Path(__file__).resolve().parents[1] / "probes"
+PROBES = Path(__file__).resolve().parents[2] / "probes"
 
 
 def run_probe(name: str, *args: str) -> subprocess.CompletedProcess[str]:
