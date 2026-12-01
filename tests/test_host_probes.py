@@ -1,0 +1,59 @@
+"""Run every host probe as a test, and prove the confinement probes are able to fail.
+
+These need the real `claude` and `codex` CLIs and, for Codex, a working sandbox. They call
+no real model. A **skip is not a pass**: before a release they must all run and pass on a
+machine that has both CLIs.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+PROBES = Path(__file__).resolve().parents[1] / "probes"
+
+
+def run_probe(name: str, *args: str) -> subprocess.CompletedProcess[str]:
+    cli = name.split("_", 1)[0]
+    if shutil.which(cli) is None:
+        pytest.skip(f"{cli} is not installed; this host fact is unverified")
+    return subprocess.run(
+        [sys.executable, "-B", str(PROBES / f"{name}.py"), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "codex_sandbox",
+        "codex_instructions",
+        "codex_builder_limits",
+        "claude_confinement",
+        "claude_hook_ask",
+    ],
+)
+def test_host_fact_still_holds(name: str) -> None:
+    result = run_probe(name)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "PASS" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("name", "expected_failure"),
+    [
+        ("codex_sandbox", "FAIL  refused: ignored file beside tracked"),
+        ("claude_confinement", "FAIL  outside read, absolute: attempted and refused"),
+    ],
+)
+def test_probe_detects_a_weakened_reviewer(name: str, expected_failure: str) -> None:
+    result = run_probe(name, "--sabotage")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert expected_failure in result.stdout
