@@ -46,6 +46,43 @@ def _rows(data: bytes, path: str, required: tuple[str, ...]) -> list[dict[str, s
     return rows
 
 
+def status_cell_violation(before: bytes, after: bytes, config: Config, item_id: str) -> str | None:
+    """None when the only difference between two versions of the backlog is the item's status
+    cell; otherwise what else differs. Rows, order and columns must all be unchanged."""
+    spec = config.spec
+    status, id_column = spec.column("status"), spec.column("id")
+    if status is None:
+        return "no status column is mapped, so nothing in the backlog may change"
+    tables = []
+    for data in (before, after):
+        try:
+            text = data.decode("utf-8-sig")
+            tables.append(list(csv.reader(io.StringIO(text, newline=""), strict=True)))
+        except (UnicodeDecodeError, csv.Error):
+            return "the backlog can't be parsed"
+    old, new = tables
+    if not old or not new or old[0] != new[0]:
+        return "the columns changed"
+    header = old[0]
+    if status not in header or id_column not in header or len(set(header)) != len(header):
+        return "the status or id column is missing or ambiguous"
+    if len(old) != len(new):
+        return "rows were added or removed"
+    status_at, id_at = header.index(status), header.index(id_column)
+    for number, (was, now) in enumerate(zip(old[1:], new[1:], strict=True), start=2):
+        if was == now:
+            continue
+        is_item = len(was) == len(now) == len(header) and was[id_at] == now[id_at] == item_id
+        if not is_item:
+            return f"record {number} changed, and it is not the {item_id} row"
+        differing = [header[i] for i in range(len(header)) if was[i] != now[i]]
+        if differing != [status]:
+            return f"{item_id} changed in {', '.join(differing)}, not only in {status}"
+        if spec.status_values and now[status_at] not in spec.status_values:
+            return f"{item_id} has status {now[status_at]!r}, not in the vocabulary"
+    return None
+
+
 def _decisions(
     git: Git, config: Config, commit: str, text: str
 ) -> tuple[tuple[Decision, ...], tuple[str, ...]]:

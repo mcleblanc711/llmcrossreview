@@ -22,12 +22,14 @@ import shlex
 
 from . import __version__, contracts
 from . import author as author_mod
+from . import cycle as cycle_mod
 from . import gates as gates_mod
 from . import roles as roles_mod
 from . import trust as trust_mod
 from .errors import LLMCrossreviewError
 from .gitx import Git
 from .policy import Policy, branch_policy_changes, executable_digest, load_policy
+from .records import ItemRecords
 from .spec import SpecView, load_spec
 
 HEADER_END = "<!-- llmcrossreview:header-end -->"
@@ -41,7 +43,6 @@ class PrepareOptions:
     item: str
     author_path: Path
     diff_base: str | None = None
-    previous_reviewed: str | None = None
     gate_run: str | None = None
     no_verify: bool = False
     draft: bool = False
@@ -89,33 +90,36 @@ def require_clean_tree(git: Git, *, when: str) -> None:
     )
 
 
-def reviewed_revision(
-    git: Git, round_number: int, requested: str | None, *, head: str
-) -> str | None:
-    """Resolve and validate the commit the preceding review examined.
+def reviewed_revision(git: Git, previous: str | None, *, head: str) -> str | None:
+    """Validate the commit the preceding accepted review examined.
 
     It must be an ancestor of the pinned HEAD (not a fresh ``HEAD`` lookup) and differ from it.
     """
-    if round_number == 1:
-        if requested is not None:
-            raise LLMCrossreviewError("--previous-reviewed is only valid for round 2 or later.")
+    if previous is None:
         return None
-    if requested is None:
-        raise LLMCrossreviewError(
-            f"Round {round_number} requires --previous-reviewed <commit>: the exact commit "
-            "named in the preceding review."
-        )
-    reviewed = git.resolve_commit(requested, label="--previous-reviewed")
+    reviewed = git.resolve_commit(previous, label="the previously reviewed commit")
     if reviewed == head:
         raise LLMCrossreviewError(
-            "--previous-reviewed resolves to HEAD, so there is no remediation delta to review."
+            "the last accepted review examined HEAD itself, so there is no remediation delta "
+            "to review."
         )
     if not git.is_ancestor(reviewed, head):
         raise LLMCrossreviewError(
-            "--previous-reviewed must be an ancestor of HEAD; the named review does not "
-            "describe this branch's remediation history."
+            f"the last accepted review examined {reviewed[:12]}, which must be an ancestor of "
+            "HEAD; it does not describe this branch's remediation history (was it rebased or "
+            "amended?)."
         )
     return reviewed
+
+
+def check_round(where: cycle_mod.Position, item: str, *, cycle: int, round_number: int) -> None:
+    """The author file's cycle and round must be the ones the records say come next."""
+    if (cycle, round_number) != (where.cycle, where.round):
+        raise LLMCrossreviewError(
+            f"the author file is for cycle {cycle} round {round_number}, but the accepted "
+            f"reviews of {item} say the next is cycle {where.cycle} round {where.round}. "
+            "`llmcrossreview author init` with no --cycle or --round creates the right file."
+        )
 
 
 # -- rendering ----------------------------------------------------------------------------
@@ -434,7 +438,6 @@ def prepare(git: Git, options: PrepareOptions, *, policy: Policy | None = None) 
     )
     base_ref = options.diff_base or config.base
     base = git.resolve_commit(base_ref, label="diff base")
-    reviewed = reviewed_revision(git, author.round, options.previous_reviewed, head=head)
     view = load_spec(
         git,
         config,
@@ -450,6 +453,18 @@ def prepare(git: Git, options: PrepareOptions, *, policy: Policy | None = None) 
         reviewer=options.reviewer,
         allow_same_model=options.allow_same_model,
     )
+    records = ItemRecords(git, view.head.id)
+    where = cycle_mod.position(records)
+    check_round(where, view.head.id, cycle=author.cycle, round_number=author.round)
+    cycle_mod.check_lock(
+        where.lock,
+        item=view.head.id,
+        builder=roles.builder.adapter,
+        reviewer=roles.reviewer.adapter,
+        contract_id=contract.id,
+        contract_digest=contract.digest,
+    )
+    reviewed = reviewed_revision(git, where.previous_reviewed, head=head)
 
     warnings: list[str] = []
     gate_run: gates_mod.GateRun | None = None

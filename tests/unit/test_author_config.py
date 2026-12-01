@@ -128,12 +128,12 @@ def test_the_header_binds_item_and_round(repo: Repo) -> None:
 
 
 def test_prepare_takes_the_round_from_the_author_file(repo: Repo) -> None:
-    reviewed = repo.head()
+    repo.seed_accepted(repo.head())
     repo.write("src/app.txt", "fixed\n")
     repo.commit("fix")
     path = fresh(repo, round_number=2)
     fill(path, decisions="x", risks="none", dispositions="B1 fixed.")
-    result = repo.prepare(no_verify=True, author_path=path, previous_reviewed=reviewed)
+    result = repo.prepare(no_verify=True, author_path=path)
     body = result.request_path.read_text()
     assert result.manifest["round"] == 2
     assert "(round 2)" in body.splitlines()[0]

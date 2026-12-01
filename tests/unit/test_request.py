@@ -171,20 +171,24 @@ def test_the_request_pins_head_and_the_diff_base_to_full_hashes(repo: Repo) -> N
 
 def test_the_embedded_diffs_survive_the_pinning(repo: Repo) -> None:
     reviewed = repo.head()
+    repo.seed_accepted(reviewed)
     repo.write("src/app.txt", "hello, fixed\n")
     head = repo.commit("fix")
     base = repo.rev("main")
-    body = _body(repo.prepare(round_number=2, previous_reviewed=reviewed, no_verify=True))
+    result = repo.prepare(round_number=2, no_verify=True)
+    body = _body(result)
     assert f"# Remediation diff (`git diff {reviewed}..{head}`)" in body
     assert f"# Full branch diff for context only (`git diff {base}...{head}`)" in body
     assert "+hello, fixed" in body
+    assert result.manifest["previous_reviewed"] == reviewed
 
 
 def test_the_remediation_section_leads_and_names_the_pinned_head(repo: Repo) -> None:
     reviewed = repo.head()
+    repo.seed_accepted(reviewed)
     repo.write("src/app.txt", "hello, fixed\n")
     head = repo.commit("fix")
-    body = _body(repo.prepare(round_number=2, previous_reviewed=reviewed, no_verify=True))
+    body = _body(repo.prepare(round_number=2, no_verify=True))
     delta = section(body, "## Previous review and remediation delta")
     assert f"The preceding review examined commit `{reviewed}`" in delta
     assert f"Review request HEAD\n`{head}`" in delta
@@ -196,18 +200,15 @@ def test_the_remediation_section_leads_and_names_the_pinned_head(repo: Repo) -> 
 def test_previous_reviewed_rules(repo: Repo) -> None:
     head = repo.head()
     g = repo.g
-    with pytest.raises(LLMCrossreviewError, match="only valid for round 2"):
-        request.reviewed_revision(g, 1, "HEAD~1", head=head)
-    with pytest.raises(LLMCrossreviewError, match="requires --previous-reviewed"):
-        request.reviewed_revision(g, 2, None, head=head)
-    with pytest.raises(LLMCrossreviewError, match="resolves to HEAD"):
-        request.reviewed_revision(g, 2, "HEAD", head=head)
+    assert request.reviewed_revision(g, None, head=head) is None
+    with pytest.raises(LLMCrossreviewError, match="examined HEAD itself"):
+        request.reviewed_revision(g, head, head=head)
     repo.git("switch", "-q", "-c", "elsewhere", "main")
     other = repo.commit("unrelated")
     repo.git("switch", "-q", "feat/abc-101")
     with pytest.raises(LLMCrossreviewError, match="must be an ancestor"):
-        request.reviewed_revision(g, 3, other, head=head)
-    assert request.reviewed_revision(g, 4, "HEAD~1", head=head) == repo.rev("HEAD~1")
+        request.reviewed_revision(g, other, head=head)
+    assert request.reviewed_revision(g, repo.rev("HEAD~1"), head=head) == repo.rev("HEAD~1")
 
 
 def test_the_ancestry_check_uses_the_pinned_head(repo: Repo) -> None:
@@ -215,8 +216,8 @@ def test_the_ancestry_check_uses_the_pinned_head(repo: Repo) -> None:
     pinned = repo.head()
     repo.write("later.txt", "x\n")
     repo.commit("later")  # HEAD moves on; the pinned value must still be what is checked
-    with pytest.raises(LLMCrossreviewError, match="resolves to HEAD"):
-        request.reviewed_revision(repo.g, 2, pinned, head=pinned)
+    with pytest.raises(LLMCrossreviewError, match="examined HEAD itself"):
+        request.reviewed_revision(repo.g, pinned, head=pinned)
 
 
 def test_the_request_ends_with_the_nonce_and_the_manifest_records_it(repo: Repo) -> None:

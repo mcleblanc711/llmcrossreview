@@ -25,6 +25,9 @@ SPEC_PROVIDERS = ("csv", "brief")
 SAFE_ITEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 SAFE_SECTION_ID = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 SAFE_GATE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+SAFE_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}")
+SAFE_EFFORT = re.compile(r"[a-z]{1,20}")
+GLOB_CHARS = frozenset("*?[]{}")
 
 REQUIRED_COLUMNS = ("id", "title", "description", "acceptance")
 OPTIONAL_COLUMNS = ("status", "depends", "references", "group", "builder", "reviewer")
@@ -114,6 +117,17 @@ class SpecConfig:
 
 
 @dataclass(frozen=True)
+class CodexReviewer:
+    """``[reviewer.codex]``. ``readable_ignored`` widens what the reviewer can read, so it is
+    read from the pinned policy, shown at approval and bound into the approval id."""
+
+    model: str | None = None
+    effort: str | None = None
+    timeout_s: int | None = None
+    readable_ignored: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Config:
     requires: str
     contract: str
@@ -130,6 +144,8 @@ class Config:
     gates: tuple[Gate, ...] = ()
     gates_none: bool = False
     watch_paths: tuple[str, ...] = ()
+    codex: CodexReviewer = CodexReviewer()
+    post_approval_paths: tuple[str, ...] = ()
     raw: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
     def policy_files(self) -> tuple[str, ...]:
@@ -326,9 +342,19 @@ def parse_config(text: bytes | str, *, source: str = CONFIG_FILE) -> Config:
         _relative_path(item, "policy.watch_paths") for item in policy.str_list("watch_paths")
     )
     policy.finish()
+
+    reviewer_tables = top.table("reviewer")
+    codex = _codex_reviewer(reviewer_tables.table("codex"))
+    reviewer_tables.finish()
+
+    merge = top.table("merge")
+    post_approval = tuple(
+        _post_approval_path(item) for item in merge.str_list("post_approval_paths")
+    )
+    merge.finish()
     top.finish()
 
-    return Config(
+    config = Config(
         requires=requires,
         contract=contract,
         project_name=project_name,
@@ -344,8 +370,69 @@ def parse_config(text: bytes | str, *, source: str = CONFIG_FILE) -> Config:
         gates=gates,
         gates_none=gates_none,
         watch_paths=watch_paths,
+        codex=codex,
+        post_approval_paths=post_approval,
         raw=data,
     )
+    _check_post_approval(config)
+    return config
+
+
+def _codex_reviewer(table: _Table) -> CodexReviewer:
+    model = table.get("model", str)
+    if model is not None and not SAFE_MODEL.fullmatch(model):
+        raise LLMCrossreviewError(f"config: reviewer.codex.model is not a model name: {model!r}")
+    effort = table.get("effort", str)
+    if effort is not None and not SAFE_EFFORT.fullmatch(effort):
+        raise LLMCrossreviewError(f"config: reviewer.codex.effort is not an effort: {effort!r}")
+    timeout_s = table.get("timeout_s", int)
+    if timeout_s is not None and timeout_s < 1:
+        raise LLMCrossreviewError("config: reviewer.codex.timeout_s must be positive.")
+    readable = []
+    for item in table.str_list("readable_ignored"):
+        path = _relative_path(item, "reviewer.codex.readable_ignored")
+        if path == "." or PurePosixPath(path).parts[0] == ".git":
+            raise LLMCrossreviewError(
+                f"config: reviewer.codex.readable_ignored may not be {item!r}."
+            )
+        readable.append(path)
+    table.finish()
+    return CodexReviewer(model, effort, timeout_s, tuple(readable))
+
+
+def _post_approval_path(value: str) -> str:
+    """An exact file, or ``dir/`` for everything under a directory. No patterns: a broad one
+    would quietly let unreviewed changes follow an approval."""
+    if GLOB_CHARS & set(value):
+        raise LLMCrossreviewError(
+            f"config: merge.post_approval_paths takes exact paths or 'dir/', not {value!r}."
+        )
+    path = _relative_path(value, "merge.post_approval_paths")
+    if path == ".":
+        raise LLMCrossreviewError("config: merge.post_approval_paths may not be the whole tree.")
+    return path + "/" if value.endswith("/") else path
+
+
+def covers(entry: str, path: str) -> bool:
+    """Whether a ``post_approval_paths`` entry covers a repository path."""
+    return path.startswith(entry) if entry.endswith("/") else path == entry
+
+
+def _check_post_approval(config: Config) -> None:
+    """Nothing that decides the review, or what it was judged against, may change after it."""
+    protected = [*config.policy_files(), *config.watch_paths]
+    protected += [p for p in (config.spec.path, config.spec.decisions_path) if p]
+    for entry in config.post_approval_paths:
+        bad = [path for path in protected if covers(entry, path)]
+        if config.spec.dir:
+            inside = config.spec.dir + "/"
+            if covers(entry, inside) or entry.startswith(inside):
+                bad.append(inside)
+        if bad:
+            raise LLMCrossreviewError(
+                f"config: merge.post_approval_paths entry {entry!r} covers {bad[0]!r}, which is "
+                "policy, a watched path or the spec; it may not change after approval."
+            )
 
 
 def _author_sections(raw: list[Any]) -> tuple[AuthorSection, ...]:

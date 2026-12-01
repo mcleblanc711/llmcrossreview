@@ -1,6 +1,8 @@
 """Command line. Thin: parse arguments, call a service, print the result.
 
-Exit status: 0 success, 1 a gate failed, 2 refused or invalid.
+Exit status: 0 success; 1 a gate failed, a review was not accepted, or merge-check did not
+pass; 2 refused or invalid. An accepted review exits 0 whatever its verdict: use
+`merge-check` to ask whether the change may merge.
 """
 
 from __future__ import annotations
@@ -11,7 +13,21 @@ import json
 from pathlib import Path
 import sys
 
-from . import __version__, author, gates, presets, request, trust
+from . import (
+    __version__,
+    accept,
+    approval,
+    author,
+    cycle,
+    gates,
+    jobs,
+    mergecheck,
+    presets,
+    records,
+    request,
+    run,
+    trust,
+)
 from .config import ADAPTERS, CONFIG_FILE, parse_config
 from .errors import LLMCrossreviewError
 from .gitx import Git
@@ -158,8 +174,16 @@ def cmd_author(args: argparse.Namespace) -> int:
         from .spec import check_item_id
 
         item = check_item_id(args.item, policy.config.spec.id_pattern)
-        path = author.init(git, policy.config, item, cycle=args.cycle, round_number=args.round)
+        where = cycle.position(records.ItemRecords(git, item))
+        round_cycle = args.cycle or where.cycle
+        round_number = args.round or where.round
+        path = author.init(git, policy.config, item, cycle=round_cycle, round_number=round_number)
         _out(f"Wrote {path.relative_to(git.root)}. Fill every section; it is never overwritten.")
+        if (round_cycle, round_number) != (where.cycle, where.round):
+            _err(
+                f"WARNING: the accepted reviews say the next is cycle {where.cycle} round "
+                f"{where.round}; `review prepare` will refuse this file."
+            )
         return 0
     parsed = author.parse(Path(args.file), policy.config)
     _out(f"{args.file}: {parsed.item} cycle {parsed.cycle} round {parsed.round}: complete "
@@ -173,7 +197,6 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         item=args.item,
         author_path=Path(args.author),
         diff_base=args.base,
-        previous_reviewed=args.previous_reviewed,
         gate_run=args.gate_run,
         no_verify=args.no_verify,
         draft=args.draft,
@@ -206,6 +229,144 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     _out(f"manifest: {result.manifest_path.relative_to(git.root)}")
     _out(f"verification: {result.manifest['verification']['summary']}")  # type: ignore[index]
     return 0
+
+
+# -- review run, approval, jobs, merge-check -----------------------------------------------
+
+
+def _print_job(status: jobs.JobStatus) -> None:
+    verdict = f" — {status.verdict}" if status.verdict else ""
+    _out(f"{status.attempt}  {status.item}  {status.state}{verdict}")
+    for reason in status.reasons:
+        _out(f"    - {reason}")
+    if status.response:
+        _out(f"    reply: {status.response}")
+    if status.finished and status.state != accept.ACCEPTED:
+        _out(f"    kept for inspection: {status.directory}")
+
+
+def _job_exit(status: jobs.JobStatus) -> int:
+    return 0 if status.state == accept.ACCEPTED else 1
+
+
+def cmd_review_run(args: argparse.Namespace) -> int:
+    git = Git.discover()
+    options = run.RunOptions(
+        request=Path(args.request),
+        model=args.model,
+        effort=args.effort,
+        timeout_s=args.timeout,
+        allow_global_instructions=args.allow_global_instructions,
+    )
+    if args.dry_run:
+        planned = run.dry_run(git, options)
+        for check in planned.checks:
+            _out(f"preflight: {check}")
+        _out()
+        _out(planned.action.describe())
+        _out("\nDry run: nothing was sent and nothing was spent.")
+        return 0
+    sent = run.send(git, options, confirm=approval.tty_confirm)
+    for check in sent.plan.checks:
+        _out(f"preflight: {check}")
+    _out(f"approved ({sent.approved_by}); sent as job {sent.attempt}")
+    if args.detach:
+        _out(f"Follow it with `llmcrossreview jobs wait {sent.attempt}`.")
+        return 0
+    _out(f"Waiting (up to {sent.plan.settings.timeout_s}s). Ctrl-C stops waiting, not the review.")
+    try:
+        sent.worker.wait()
+    except KeyboardInterrupt:
+        _err(f"\nStill running: `llmcrossreview jobs wait {sent.attempt}`.")
+        return 1
+    status = jobs.find(git, sent.attempt)
+    _print_job(status)
+    return _job_exit(status)
+
+
+def cmd_review_status(args: argparse.Namespace) -> int:
+    git = Git.discover()
+    item_records = records.ItemRecords(git, args.item)
+    where = cycle.position(item_records)
+    lock = where.lock
+    _out(
+        f"{args.item}: next is cycle {where.cycle} round {where.round}"
+        + (f", against {where.previous_reviewed}" if where.previous_reviewed else "")
+    )
+    if lock is None:
+        _out("roles: not locked (nothing sent yet)")
+    else:
+        _out(
+            f"locked: builder {lock.builder}, reviewer {lock.reviewer}, contract "
+            f"{lock.contract_id or '(locks at the next send)'}"
+        )
+    for entry in item_records.ledger():
+        labels = f"  [{'; '.join(entry.labels)}]" if entry.labels else ""
+        _out(
+            f"  accepted: cycle {entry.cycle} round {entry.round} {entry.verdict} of "
+            f"{entry.head[:12]} (job {entry.attempt}){labels}"
+        )
+    for status in jobs.list_jobs(git, args.item):
+        _print_job(status)
+    return 0
+
+
+def cmd_review_reassign(args: argparse.Namespace) -> int:
+    git = Git.discover()
+    done = cycle.reassign(
+        git, args.item, builder=args.builder, reviewer=args.reviewer, confirm=approval.tty_confirm
+    )
+    if done.new_cycle:
+        _out(f"{args.item}: cycle {done.cycle} starts at a broad round 1.")
+    else:
+        _out(f"{args.item}: the lock of cycle {done.cycle} was replaced (nothing was accepted).")
+    _out(f"builder {done.builder}, reviewer {done.reviewer}")
+    return 0
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    action = approval.approve(args.action_id, approval.tty_confirm)
+    _out(f"Approved action {action.id} for one use. Run the command that asked for it again.")
+    return 0
+
+
+def cmd_jobs(args: argparse.Namespace) -> int:
+    git = Git.discover()
+    if args.action == "list":
+        found = jobs.list_jobs(git, args.item)
+        if not found:
+            _out("No review jobs.")
+        for status in found:
+            _print_job(status)
+        return 0
+    if args.action == "status":
+        status = jobs.find(git, args.job)
+    else:
+        status = jobs.wait(git, args.job, timeout_s=args.timeout)
+    _print_job(status)
+    return _job_exit(status)
+
+
+def cmd_merge_check(args: argparse.Namespace) -> int:
+    git = Git.discover()
+    result = mergecheck.check(git, args.item)
+    if result.approved is not None:
+        for label in result.approved.labels:
+            _out(f"label: {label}")
+    if result.passed:
+        approved = result.approved
+        assert approved is not None
+        _out(
+            f"PASS: {approved.reviewer} APPROVE (cycle {approved.cycle} round {approved.round}) "
+            f"of {approved.head} covers HEAD {result.head}."
+        )
+        for path in result.after_approval:
+            _out(f"  changed since the approval, as allowed: {path}")
+        return 0
+    _err(f"FAIL: {args.item} may not merge:")
+    for reason in result.reasons:
+        _err(f"  - {reason}")
+    return 1
 
 
 # -- parser -------------------------------------------------------------------------------
@@ -265,8 +426,8 @@ def build_parser() -> argparse.ArgumentParser:
     author_sub = author_parser.add_subparsers(dest="action", required=True)
     a_init = author_sub.add_parser("init")
     a_init.add_argument("item")
-    a_init.add_argument("--round", type=_positive, required=True)
-    a_init.add_argument("--cycle", type=_positive, default=1)
+    a_init.add_argument("--round", type=_positive, help="default: from the accepted reviews")
+    a_init.add_argument("--cycle", type=_positive, help="default: from the accepted reviews")
     _policy_flag(a_init)
     a_init.set_defaults(func=cmd_author)
     a_check = author_sub.add_parser("check")
@@ -274,13 +435,12 @@ def build_parser() -> argparse.ArgumentParser:
     _policy_flag(a_check)
     a_check.set_defaults(func=cmd_author)
 
-    review = sub.add_parser("review", help="prepare a review request")
+    review = sub.add_parser("review", help="prepare, run and track reviews")
     review_sub = review.add_subparsers(dest="action", required=True)
     prep = review_sub.add_parser("prepare")
     prep.add_argument("item")
     prep.add_argument("--author", required=True, metavar="FILE")
     prep.add_argument("--base", metavar="REV", help="diff base (default: project.base)")
-    prep.add_argument("--previous-reviewed", metavar="COMMIT")
     prep.add_argument("--gate-run", metavar="ID")
     mode = prep.add_mutually_exclusive_group()
     mode.add_argument("--no-verify", action="store_true")
@@ -291,6 +451,50 @@ def build_parser() -> argparse.ArgumentParser:
     prep.add_argument("--brief", metavar="PATH", help="brief file (brief provider only)")
     _policy_flag(prep)
     prep.set_defaults(func=cmd_prepare)
+
+    run_parser = review_sub.add_parser("run", help="send a prepared request (PAID; approval)")
+    run_parser.add_argument("request", help="the *.request.md that prepare wrote")
+    run_parser.add_argument("--dry-run", action="store_true", help="every free check; no send")
+    run_parser.add_argument("--detach", action="store_true", help="return once it is sent")
+    run_parser.add_argument("--model")
+    run_parser.add_argument("--effort")
+    run_parser.add_argument("--timeout", type=_positive, metavar="SECONDS")
+    run_parser.add_argument(
+        "--allow-global-instructions",
+        action="store_true",
+        help="send although $CODEX_HOME/AGENTS.md reaches the reviewer (labelled)",
+    )
+    run_parser.set_defaults(func=cmd_review_run)
+
+    status_parser = review_sub.add_parser("status", help="rounds, locks and jobs of an item")
+    status_parser.add_argument("item")
+    status_parser.set_defaults(func=cmd_review_status)
+
+    reassign = review_sub.add_parser("reassign", help="change locked roles (approval)")
+    reassign.add_argument("item")
+    reassign.add_argument("--builder", choices=ADAPTERS, required=True)
+    reassign.add_argument("--reviewer", choices=ADAPTERS, required=True)
+    reassign.set_defaults(func=cmd_review_reassign)
+
+    approve = sub.add_parser("approve", help="approve one pending action, at your terminal")
+    approve.add_argument("action_id")
+    approve.set_defaults(func=cmd_approve)
+
+    jobs_parser = sub.add_parser("jobs", help="review jobs")
+    jobs_sub = jobs_parser.add_subparsers(dest="action", required=True)
+    jobs_list = jobs_sub.add_parser("list")
+    jobs_list.add_argument("--item")
+    jobs_list.set_defaults(func=cmd_jobs)
+    for name in ("status", "wait"):
+        one = jobs_sub.add_parser(name)
+        one.add_argument("job")
+        if name == "wait":
+            one.add_argument("--timeout", type=_positive, metavar="SECONDS")
+        one.set_defaults(func=cmd_jobs)
+
+    merge = sub.add_parser("merge-check", help="does an accepted APPROVE cover HEAD?")
+    merge.add_argument("item")
+    merge.set_defaults(func=cmd_merge_check)
     return parser
 
 

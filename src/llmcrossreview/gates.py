@@ -19,7 +19,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import signal
 import subprocess
 import time
 
@@ -28,10 +27,10 @@ from .config import Config, Gate
 from .errors import LLMCrossreviewError
 from .gitx import Git
 from .policy import Policy, executable_digest
+from .procs import kill_group
 
 PASS, FAIL, SKIPPED, TIMEOUT = "PASS", "FAIL", "SKIPPED", "TIMEOUT"
 RUN_ID = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{8}")
-KILL_GRACE_S = 5
 
 
 @dataclass(frozen=True)
@@ -165,7 +164,7 @@ def _run_one(git: Git, gate: Gate, log_path: Path, base_would_run: bool | None) 
         try:
             returncode = process.wait(timeout=gate.timeout_s)
         except subprocess.TimeoutExpired:
-            _kill_group(process)
+            kill_group(process)
             return GateResult(
                 gate.name, argv, TIMEOUT, None, time.monotonic() - started, relative_log,
                 f"timed out after {gate.timeout_s}s", base_would_run,
@@ -176,19 +175,6 @@ def _run_one(git: Git, gate: Gate, log_path: Path, base_would_run: bool | None) 
     return GateResult(
         gate.name, argv, status, returncode, duration, relative_log, reason, base_would_run
     )
-
-
-def _kill_group(process: subprocess.Popen[bytes]) -> None:
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(process.pid, sig)
-        except ProcessLookupError:
-            return
-        try:
-            process.wait(timeout=KILL_GRACE_S)
-            return
-        except subprocess.TimeoutExpired:
-            continue
 
 
 def run(git: Git, policy: Policy, *, head: str, stop_first: bool) -> GateRun:

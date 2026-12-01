@@ -20,6 +20,7 @@ from pathlib import Path
 import tempfile
 import tomllib
 
+from . import approval
 from .errors import LLMCrossreviewError
 from .gitx import Git
 from .policy import Policy, executable_digest
@@ -165,29 +166,5 @@ def revoke(git: Git) -> bool:
 
 
 def tty_confirm(text: str) -> bool:
-    """Show ``text`` on the controlling terminal and require the operator to type ``trust``.
-
-    Reading ``/dev/tty`` rather than stdin keeps an agent's piped input from answering. This
-    stops accidents by cooperating agents; a process that allocates its own terminal can still
-    answer, so it is not a security boundary.
-    """
-    # A terminal is not seekable, so a buffered "r+" file object cannot be opened on it; use
-    # the raw descriptor for both directions.
-    try:
-        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
-    except OSError:
-        raise LLMCrossreviewError(
-            "trust approve needs a controlling terminal. Run it yourself in a terminal."
-        ) from None
-    try:
-        prompt = text + "\n\nType 'trust' to approve this config for this repository: "
-        os.write(fd, prompt.encode("utf-8"))
-        answer = b""
-        while not answer.endswith(b"\n") and len(answer) < 256:
-            chunk = os.read(fd, 1)
-            if not chunk:
-                break
-            answer += chunk
-    finally:
-        os.close(fd)
-    return answer.decode("utf-8", "replace").strip() == "trust"
+    """Ask at the controlling terminal; the operator types ``trust``."""
+    return approval.tty_confirm(text, "trust", "to approve this config for this repository")

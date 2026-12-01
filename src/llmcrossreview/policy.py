@@ -155,6 +155,19 @@ def load_policy(git: Git, *, head: str, policy_from: str = "base") -> Policy:
             )
         source, label, commit = "base", None, ref_commit
 
+    return _assemble(git, config, config_bytes, source, ref_name, ref_commit, commit, label)
+
+
+def _assemble(
+    git: Git,
+    config: Config,
+    config_bytes: bytes,
+    source: str,
+    ref_name: str,
+    ref_commit: str | None,
+    commit: str,
+    label: str | None,
+) -> Policy:
     context, conventions = _read_policy_texts(git, commit, config)
     texts = ([(config.context_file, context)] if config.context_file and context else []) + list(
         conventions
@@ -170,6 +183,40 @@ def load_policy(git: Git, *, head: str, policy_from: str = "base") -> Policy:
         conventions=conventions,
         digest=_policy_digest(source, config_bytes, texts, commit),
     )
+
+
+def load_pinned(
+    git: Git,
+    *,
+    source: str,
+    ref_name: str,
+    ref_commit: str | None,
+    head: str,
+    digest: str,
+    label: str | None,
+) -> Policy:
+    """Reread the policy a manifest pinned, by full hashes, and check its digest.
+
+    Nothing is resolved by name here: the policy ref may have moved since ``prepare``, and the
+    review must run under the rules the request was written under.
+    """
+    if source not in ("base", "head", "bootstrap"):
+        raise LLMCrossreviewError(
+            f"the request's policy source is {source!r}; only a policy read from git can be run."
+        )
+    if ref_commit is None:
+        raise LLMCrossreviewError("the request pins no policy commit.")
+    commit = ref_commit if source == "base" else head
+    data = git.read_at(commit, CONFIG_FILE)
+    if data is None:
+        raise LLMCrossreviewError(f"there is no {CONFIG_FILE} at the pinned {commit[:12]}.")
+    config = parse_config(data, source=f"{CONFIG_FILE} at {commit[:12]}")
+    policy = _assemble(git, config, data, source, ref_name, ref_commit, commit, label)
+    if policy.digest != digest:
+        raise LLMCrossreviewError(
+            "the policy read at the manifest's pins does not match the manifest's policy digest."
+        )
+    return policy
 
 
 def load_policy_from_files(
