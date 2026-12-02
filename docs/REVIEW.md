@@ -57,12 +57,15 @@ A paid review and a role reassignment need your approval. Either:
 - run the command in your terminal: it shows what it will do and asks you to type `send` (or
   `reassign`) at `/dev/tty`; or
 - if it was run without a terminal, it prints an action id. Run
-  `llmcrossreview approve <id>` in your terminal, then run the command again.
+  `llmcrossreview approve <id>` in your terminal, then run the command again; or
+- for paid reviews, approve several sends ahead of time with a **standing grant**
+  (`llmcrossreview grant create`, in your terminal). A send that matches its terms needs no
+  prompt; see `docs/AUTOMATION.md`.
 
 The id is a digest of the exact inputs: the clone, request and manifest digests, HEAD, cycle,
 round, roles, contract, model, effort, timeout, CLI version, `readable_ignored`, any global
-instructions and the labels. The text you are shown is made from those same inputs. A grant
-is used **once**. It lives under `$XDG_STATE_HOME/llmcrossreview/approvals`.
+instructions and the labels. The text you are shown is made from those same inputs. An
+`approve` grant is used **once**. It lives under `$XDG_STATE_HOME/llmcrossreview/approvals`.
 
 This stops accidents by cooperating agents. It is not a security boundary: a process that
 allocates its own terminal, or writes your state directory, can get past it.

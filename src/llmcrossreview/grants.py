@@ -1,0 +1,286 @@
+"""Standing grants: approve several paid reviews ahead of time, within fixed terms.
+
+``llmcrossreview grant create`` is run by the operator in their own terminal and confirmed at
+``/dev/tty``. It allows up to ``sends`` paid reviews until it expires, for the listed items (or
+any item), on these **terms**, which a send must match exactly:
+
+- the clone, the builder and the reviewer, and the contract with its digest;
+- where the policy is read from (``base``, ``head`` or ``bootstrap``), the policy ref, and the
+  exact bytes of the config file, so a branch can't widen ``readable_ignored`` or change the
+  gates or reviewer settings under a ``--policy-from head`` grant;
+- the resolved model, effort and timeout, and the Codex CLI version;
+- ``readable_ignored`` and any global instruction files, with their digests.
+
+The commit, round and request may differ: that is what lets the review loop go on without a
+terminal. A grant never covers a same-model review or a request whose gates were not run.
+
+The grant file is written once and never changed. Each send claims the next numbered use file
+with an exclusive create, so no more than ``sends`` reviews can be sent however many run at
+once. Revoking renames the grant away. As with every approval here, this stops accidents by
+cooperating agents; it is not a security boundary.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+from typing import Any
+
+from . import approval
+from .errors import LLMCrossreviewError
+from .policy import Policy, sha256
+from .records import dump_json, load_json, now, write_new
+
+GRANT_ID = re.compile(r"g[0-9a-f]{12}")
+MAX_SENDS = 50
+MAX_HOURS = 7 * 24
+ANY_ITEM = "*"
+CONFIRM_WORD = "grant"
+COVERED_VERIFICATION = ("gates-passed", "gates-none")
+
+
+def terms(
+    *,
+    clone: str,
+    builder: str,
+    reviewer: str,
+    contract_id: str,
+    contract_digest: str,
+    policy: Policy,
+    model: str,
+    effort: str | None,
+    timeout_s: int,
+    codex_version: str,
+    readable_ignored: Sequence[str],
+    global_instructions: Iterable[tuple[str, str]],
+) -> dict[str, Any]:
+    """What a grant fixes. Built the same way when granting and when sending."""
+    return {
+        "clone": clone,
+        "builder": builder,
+        "reviewer": reviewer,
+        "contract": f"{contract_id} {contract_digest}",
+        "policy_source": policy.source,
+        "policy_ref": policy.ref_name,
+        "policy_config_sha256": sha256(policy.config_bytes),
+        "model": model,
+        "effort": effort,
+        "timeout_s": timeout_s,
+        "codex_version": codex_version,
+        "readable_ignored": list(readable_ignored),
+        "global_instructions": [f"{path} sha256 {digest}" for path, digest in global_instructions],
+    }
+
+
+@dataclass(frozen=True)
+class Grant:
+    id: str
+    items: tuple[str, ...]
+    sends: int
+    expires_at: str
+    created_at: str
+    terms: Mapping[str, Any]
+
+    def covers_item(self, item: str) -> bool:
+        return ANY_ITEM in self.items or item in self.items
+
+    def expired(self, at: dt.datetime | None = None) -> bool:
+        return (at or _utcnow()) >= _parse_time(self.expires_at)
+
+    def describe(self) -> str:
+        items = "any item" if ANY_ITEM in self.items else ", ".join(self.items)
+        lines = [
+            f"Approve up to {self.sends} PAID reviews ahead of time  (grant {self.id})",
+            "",
+            f"  items       {items}",
+            f"  expires     {self.expires_at}",
+        ]
+        width = max(len(key) for key in self.terms)
+        for key, value in self.terms.items():
+            if isinstance(value, list):
+                value = ", ".join(str(entry) for entry in value) or "(none)"
+            elif value is None:
+                value = "(default)"
+            shown = str(value).encode("unicode_escape").decode("ascii")
+            lines.append(f"  {key:<{width}}  {shown}")
+        lines += [
+            "",
+            "Each send must match every line above; the commit, round and request may differ.",
+            "Never covered: a same-model review, or a request whose gates were not run.",
+            "Revoke it any time with `llmcrossreview grant revoke " + self.id + "`.",
+        ]
+        return "\n".join(lines)
+
+
+def _utcnow() -> dt.datetime:
+    return dt.datetime.now(dt.UTC).replace(microsecond=0)
+
+
+def _format_time(moment: dt.datetime) -> str:
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_time(text: str) -> dt.datetime:
+    return dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.UTC)
+
+
+def grants_dir() -> Path:
+    return approval.state_dir().parent / "grants"
+
+
+def _grant_path(grant_id: str) -> Path:
+    if not GRANT_ID.fullmatch(grant_id):
+        raise LLMCrossreviewError(f"{grant_id!r} is not a grant id.")
+    return grants_dir() / "active" / f"{grant_id}.json"
+
+
+def _uses_dir(grant_id: str) -> Path:
+    return grants_dir() / "uses" / grant_id
+
+
+def _new_id(material: Mapping[str, Any]) -> str:
+    canonical = json.dumps(material, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256((canonical + secrets.token_hex(8)).encode("utf-8")).hexdigest()
+    return "g" + digest[:12]
+
+
+def build(*, items: Sequence[str], sends: int, hours: int, terms_: Mapping[str, Any]) -> Grant:
+    if not items:
+        raise LLMCrossreviewError("name the items the grant covers (--item), or --any-item.")
+    if not 1 <= sends <= MAX_SENDS:
+        raise LLMCrossreviewError(f"--sends must be between 1 and {MAX_SENDS}.")
+    if not 1 <= hours <= MAX_HOURS:
+        raise LLMCrossreviewError(f"--hours must be between 1 and {MAX_HOURS}.")
+    created = _utcnow()
+    expires = created + dt.timedelta(hours=hours)
+    material = {"items": list(items), "sends": sends, "terms": dict(terms_)}
+    return Grant(
+        id=_new_id(material),
+        items=tuple(dict.fromkeys(items)),
+        sends=sends,
+        expires_at=_format_time(expires),
+        created_at=_format_time(created),
+        terms=dict(terms_),
+    )
+
+
+def create(grant: Grant, confirm: approval.Confirm) -> Grant:
+    """Store ``grant`` after the operator types the word at ``/dev/tty``."""
+    if not confirm(grant.describe(), CONFIRM_WORD):
+        raise LLMCrossreviewError("Not granted; nothing was changed.")
+    record = {
+        "schema": 1,
+        "id": grant.id,
+        "items": list(grant.items),
+        "sends": grant.sends,
+        "expires_at": grant.expires_at,
+        "created_at": grant.created_at,
+        "terms": dict(grant.terms),
+    }
+    write_new(_grant_path(grant.id), dump_json(record))
+    return grant
+
+
+def _load(path: Path) -> Grant | None:
+    try:
+        data = load_json(path)
+        grant = Grant(
+            id=str(data["id"]),
+            items=tuple(str(item) for item in data["items"]),
+            sends=int(data["sends"]),
+            expires_at=str(data["expires_at"]),
+            created_at=str(data["created_at"]),
+            terms=dict(data["terms"]),
+        )
+        _parse_time(grant.expires_at)
+    except (LLMCrossreviewError, KeyError, TypeError, ValueError):
+        return None  # a malformed grant grants nothing
+    if data.get("schema") != 1 or path.stem != grant.id:
+        return None
+    return grant
+
+
+def active() -> list[Grant]:
+    directory = grants_dir() / "active"
+    if not directory.is_dir():
+        return []
+    found = [_load(path) for path in sorted(directory.glob("g*.json"))]
+    return [grant for grant in found if grant is not None]
+
+
+def used(grant_id: str) -> int:
+    directory = _uses_dir(grant_id)
+    if not directory.is_dir():
+        return 0
+    return sum(1 for path in directory.glob("use-*.json"))
+
+
+def revoke(grant_id: str) -> None:
+    path = _grant_path(grant_id)
+    target = grants_dir() / "revoked" / f"{grant_id}-{secrets.token_hex(4)}.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.rename(path, target)
+    except FileNotFoundError:
+        raise LLMCrossreviewError(f"there is no active grant {grant_id}.") from None
+
+
+def differences(grant: Grant, item: str, send_terms: Mapping[str, Any]) -> list[str]:
+    """Why ``grant`` does not cover this send; empty when it does (uses aside)."""
+    reasons = []
+    if not grant.covers_item(item):
+        reasons.append(f"it does not cover item {item}")
+    if grant.expired():
+        reasons.append(f"it expired at {grant.expires_at}")
+    for key in sorted(set(grant.terms) | set(send_terms)):
+        if grant.terms.get(key) != send_terms.get(key):
+            reasons.append(
+                f"{key} differs (grant: {grant.terms.get(key)!r}; this send: "
+                f"{send_terms.get(key)!r})"
+            )
+    return reasons
+
+
+def use(
+    *,
+    item: str,
+    action_id: str,
+    send_terms: Mapping[str, Any],
+    verification: str,
+    same_model: bool,
+) -> tuple[str | None, list[str]]:
+    """Claim one send from a grant that covers it.
+
+    Returns ``(approved_by, [])`` on success, or ``(None, reasons)``: why each grant that names
+    this clone did not cover the send, so the operator can see what to change.
+    """
+    reasons: list[str] = []
+    candidates = [g for g in active() if g.terms.get("clone") == send_terms.get("clone")]
+    if not candidates:
+        return None, []
+    if same_model:
+        return None, ["a standing grant never covers a same-model review"]
+    if verification not in COVERED_VERIFICATION:
+        return None, [f"a standing grant never covers a request that is {verification}"]
+    for grant in candidates:
+        why = differences(grant, item, send_terms)
+        if why:
+            reasons.append(f"grant {grant.id}: " + "; ".join(why))
+            continue
+        uses = _uses_dir(grant.id)
+        for number in range(1, grant.sends + 1):
+            record = {"grant": grant.id, "item": item, "action": action_id, "at": now()}
+            try:
+                write_new(uses / f"use-{number}.json", dump_json(record))
+            except FileExistsError:
+                continue
+            return f"standing grant {grant.id} (send {number} of {grant.sends})", []
+        reasons.append(f"grant {grant.id}: all {grant.sends} sends are used")
+    return None, reasons

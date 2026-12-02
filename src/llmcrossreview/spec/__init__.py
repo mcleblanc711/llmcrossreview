@@ -106,3 +106,36 @@ def load_spec(
         if {d.id for d in base_item.decisions} != {d.id for d in head_item.decisions}:
             changes.append("the set of cited decisions")
     return SpecView(head_item, base_item, policy_commit, tuple(changes))
+
+
+def list_ids(git: Git, config: Config, commit: str) -> list[str]:
+    """Every item id the spec holds at ``commit``, in spec order.
+
+    Briefs are ordered by file name, so name them to sort in the order they should be built
+    (``M01-…``, ``M02-…``). Backlog rows keep their order in the CSV.
+    """
+    import re
+
+    def valid(item_id: str) -> bool:
+        return (
+            bool(SAFE_ITEM_ID.fullmatch(item_id))
+            and ".." not in item_id
+            and re.fullmatch(config.spec.id_pattern, item_id) is not None
+        )
+
+    if config.spec.provider == "csv":
+        from .csv_backlog import _rows
+
+        assert config.spec.path is not None
+        data = git.read_at(commit, config.spec.path)
+        if data is None:
+            return []
+        id_column = dict(config.spec.columns)["id"]
+        rows = _rows(data, config.spec.path, tuple(dict(config.spec.columns).values()))
+        return [row[id_column] for row in rows if valid(row[id_column])]
+    assert config.spec.dir is not None
+    listed = git.run("ls-tree", "--name-only", f"{commit}:{config.spec.dir}", check=False)
+    if listed.returncode != 0:
+        return []
+    names = sorted(line for line in listed.stdout.splitlines() if line.endswith(".md"))
+    return [name[:-3] for name in names if valid(name[:-3])]

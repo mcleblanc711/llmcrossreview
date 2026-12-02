@@ -17,12 +17,12 @@ import re
 import subprocess
 from typing import Any
 
-from . import __version__, approval, contracts, jobs
+from . import __version__, approval, contracts, grants, jobs
 from . import cycle as cycle_mod
 from . import gates as gates_mod
 from .errors import LLMCrossreviewError
 from .gitx import Git
-from .policy import Policy, load_pinned
+from .policy import Policy, load_pinned, load_policy
 from .records import INSUFFICIENT, FileLock, ItemRecords, dump_json, now, write_new
 from .request import END_MARKER_PREFIX
 from .reviewers import codex
@@ -86,6 +86,7 @@ class RunPlan:
     labels: tuple[str, ...]
     global_instructions: tuple[tuple[str, str], ...]
     action: approval.Action
+    terms: dict[str, Any]  # what a standing grant must match
 
 
 @dataclass(frozen=True)
@@ -354,6 +355,20 @@ def plan(git: Git, options: RunOptions) -> RunPlan:
             "labels": labels,
         },
     )
+    terms = grants.terms(
+        clone=str(git.common_dir()),
+        builder=pins.builder,
+        reviewer=pins.reviewer,
+        contract_id=pins.contract_id,
+        contract_digest=pins.contract_digest,
+        policy=policy,
+        model=settings.model,
+        effort=settings.effort,
+        timeout_s=settings.timeout_s,
+        codex_version=version,
+        readable_ignored=config.codex.readable_ignored,
+        global_instructions=instructions,
+    )
     return RunPlan(
         pins=pins,
         policy=policy,
@@ -368,6 +383,7 @@ def plan(git: Git, options: RunOptions) -> RunPlan:
         labels=tuple(labels),
         global_instructions=instructions,
         action=action,
+        terms=terms,
     )
 
 
@@ -386,7 +402,17 @@ def send(git: Git, options: RunOptions, *, confirm: approval.Confirm) -> Sent:
     records = ItemRecords(git, item)
     with records.lock() as item_lock:
         shown = plan(git, options)
-        approved_by = approval.require(shown.action, confirm)
+        approved_by = approval.require(
+            shown.action,
+            confirm,
+            standing=lambda: grants.use(
+                item=shown.pins.item,
+                action_id=shown.action.id,
+                send_terms=shown.terms,
+                verification=shown.pins.verification_state,
+                same_model=shown.pins.same_model,
+            ),
+        )
         # Everything again, with a fresh snapshot of what must be denied.
         ready = plan(git, options)
         if ready.action.id != shown.action.id:
@@ -395,6 +421,62 @@ def send(git: Git, options: RunOptions, *, confirm: approval.Confirm) -> Sent:
                 "cover them; nothing was sent. Run it again."
             )
         return _start(git, ready, records, item_lock, approved_by)
+
+
+def new_grant(
+    git: Git,
+    *,
+    items: list[str],
+    sends: int,
+    hours: int,
+    policy_from: str = "base",
+    builder: str | None = None,
+    reviewer: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    timeout_s: int | None = None,
+    allow_global_instructions: bool = False,
+) -> grants.Grant:
+    """A standing grant on the terms a send from this clone would have now. Stores nothing."""
+    head = git.resolve_commit("HEAD", label="HEAD")
+    policy = load_policy(git, head=head, policy_from=policy_from)
+    config = policy.config
+    builder = builder or config.builder
+    reviewer = reviewer or config.reviewer
+    if builder is None or reviewer is None:
+        raise LLMCrossreviewError("set both roles: [roles] in the config, or --builder/--reviewer.")
+    if builder == reviewer:
+        raise LLMCrossreviewError("a standing grant never covers a same-model review.")
+    if reviewer != codex.NAME:
+        raise LLMCrossreviewError(
+            f"the reviewer is {reviewer}; only a Codex reviewer can be run in this version."
+        )
+    contract = contracts.load(config.contract)
+    home = codex.codex_home()
+    instructions = codex.global_instructions(home)
+    if instructions and not allow_global_instructions:
+        raise LLMCrossreviewError(
+            f"{instructions[0][0]} would reach the reviewer. Move it aside, or pass "
+            "--allow-global-instructions to grant sends that carry it, labelled."
+        )
+    settings = codex.resolve_settings(
+        config.codex, home, model=model, effort=effort, timeout_s=timeout_s
+    )
+    terms = grants.terms(
+        clone=str(git.common_dir()),
+        builder=builder,
+        reviewer=reviewer,
+        contract_id=contract.id,
+        contract_digest=contract.digest,
+        policy=policy,
+        model=settings.model,
+        effort=settings.effort,
+        timeout_s=settings.timeout_s,
+        codex_version=codex.require_verified_version(),
+        readable_ignored=config.codex.readable_ignored,
+        global_instructions=instructions,
+    )
+    return grants.build(items=items, sends=sends, hours=hours, terms_=terms)
 
 
 def _parse_manifest(data: bytes, path: Path) -> dict[str, Any]:

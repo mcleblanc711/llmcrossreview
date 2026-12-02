@@ -20,9 +20,11 @@ from . import (
     author,
     cycle,
     gates,
+    grants,
     jobs,
     mergecheck,
     presets,
+    progress,
     records,
     request,
     run,
@@ -31,7 +33,8 @@ from . import (
 from .config import ADAPTERS, CONFIG_FILE, parse_config
 from .errors import LLMCrossreviewError
 from .gitx import Git
-from .policy import executable_digest, load_policy
+from .policy import executable_digest, head_config, load_policy
+from .spec import check_item_id
 
 
 def _out(text: str = "") -> None:
@@ -330,6 +333,86 @@ def cmd_approve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_grant(args: argparse.Namespace) -> int:
+    if args.action == "list":
+        found = grants.active()
+        if not found:
+            _out("No active standing grants.")
+        for grant in found:
+            items = "any item" if grants.ANY_ITEM in grant.items else ", ".join(grant.items)
+            state = "EXPIRED" if grant.expired() else f"expires {grant.expires_at}"
+            _out(
+                f"{grant.id}  {grants.used(grant.id)}/{grant.sends} sends used  {state}  "
+                f"{items}  model {grant.terms.get('model')}, effort "
+                f"{grant.terms.get('effort') or 'default'}"
+            )
+        return 0
+    if args.action == "revoke":
+        grants.revoke(args.grant_id)
+        _out(f"Revoked {args.grant_id}. Sends already made are unaffected.")
+        return 0
+    git = Git.discover()
+    if args.any_item:
+        items = [grants.ANY_ITEM]
+    else:
+        config = _config_at_head(git)
+        items = [check_item_id(item, config.spec.id_pattern) for item in args.item or []]
+    grant = run.new_grant(
+        git,
+        items=items,
+        sends=args.sends,
+        hours=args.hours,
+        policy_from=args.policy_from,
+        builder=args.builder,
+        reviewer=args.reviewer,
+        model=args.model,
+        effort=args.effort,
+        timeout_s=args.timeout,
+        allow_global_instructions=args.allow_global_instructions,
+    )
+    grants.create(grant, approval.tty_confirm)
+    _out(f"Granted {grant.id}: up to {grant.sends} paid reviews until {grant.expires_at}.")
+    return 0
+
+
+def _config_at_head(git: Git):  # noqa: ANN202
+    config = head_config(git, _head(git))
+    if config is None:
+        raise LLMCrossreviewError(f"{CONFIG_FILE} is not committed at HEAD.")
+    return config
+
+
+def _print_item(state: progress.ItemState) -> None:
+    status = f" [{state.spec_status}]" if state.spec_status else ""
+    _out(f"{state.id}{status}  {state.title}")
+    _out(f"    {state.state}: {state.detail}")
+
+
+def cmd_items(args: argparse.Namespace) -> int:
+    git = Git.discover()
+    states = progress.overview(git, _config_at_head(git), _head(git))
+    if not states:
+        _out("The spec has no items at HEAD.")
+    for state in states:
+        _print_item(state)
+    return 0
+
+
+def cmd_next(args: argparse.Namespace) -> int:
+    git = Git.discover()
+    found = progress.next_item(
+        git, _config_at_head(git), _head(git), skip_status=tuple(args.skip_status or ())
+    )
+    if found is None:
+        _out("Every item in the spec is approved.")
+        return 0
+    if args.id_only:
+        _out(found.id)
+    else:
+        _print_item(found)
+    return 0
+
+
 def cmd_jobs(args: argparse.Namespace) -> int:
     git = Git.discover()
     if args.action == "list":
@@ -479,6 +562,38 @@ def build_parser() -> argparse.ArgumentParser:
     approve = sub.add_parser("approve", help="approve one pending action, at your terminal")
     approve.add_argument("action_id")
     approve.set_defaults(func=cmd_approve)
+
+    grant_parser = sub.add_parser(
+        "grant", help="approve several paid reviews ahead of time (standing grants)"
+    )
+    grant_sub = grant_parser.add_subparsers(dest="action", required=True)
+    g_create = grant_sub.add_parser("create", help="at your terminal")
+    which = g_create.add_mutually_exclusive_group(required=True)
+    which.add_argument("--item", action="append", metavar="ID", help="repeat for each item")
+    which.add_argument("--any-item", action="store_true")
+    g_create.add_argument("--sends", type=_positive, required=True, help="most paid reviews")
+    g_create.add_argument("--hours", type=_positive, required=True, help="until it expires")
+    g_create.add_argument("--builder", choices=ADAPTERS)
+    g_create.add_argument("--reviewer", choices=ADAPTERS)
+    g_create.add_argument("--model")
+    g_create.add_argument("--effort")
+    g_create.add_argument("--timeout", type=_positive, metavar="SECONDS")
+    g_create.add_argument("--allow-global-instructions", action="store_true")
+    _policy_flag(g_create)
+    g_list = grant_sub.add_parser("list")
+    g_revoke = grant_sub.add_parser("revoke")
+    g_revoke.add_argument("grant_id")
+    for one in (g_create, g_list, g_revoke):
+        one.set_defaults(func=cmd_grant)
+
+    items_parser = sub.add_parser("items", help="where every item of the spec stands")
+    items_parser.set_defaults(func=cmd_items)
+    next_parser = sub.add_parser("next", help="the first item that is not approved")
+    next_parser.add_argument("--id-only", action="store_true")
+    next_parser.add_argument(
+        "--skip-status", action="append", metavar="VALUE", help="CSV status to skip; repeatable"
+    )
+    next_parser.set_defaults(func=cmd_next)
 
     jobs_parser = sub.add_parser("jobs", help="review jobs")
     jobs_sub = jobs_parser.add_subparsers(dest="action", required=True)

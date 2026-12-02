@@ -131,12 +131,25 @@ def consume(action: Action) -> bool:
     return True
 
 
-def require(action: Action, confirm: Confirm) -> str:
-    """Return how ``action`` was approved, or refuse. Nothing may be spent before this."""
+# Standing() -> (how it was approved, or None; why no standing grant covered it)
+Standing = Callable[[], "tuple[str | None, list[str]]"]
+
+
+def require(action: Action, confirm: Confirm, standing: Standing | None = None) -> str:
+    """Return how ``action`` was approved, or refuse. Nothing may be spent before this.
+
+    In order: a one-time ``approve`` grant for exactly this action, then ``standing`` (a
+    standing grant, see ``grants``), then the operator at ``/dev/tty``.
+    """
+    why: list[str] = []
     try:
         record_pending(action)
         if consume(action):
             return "llmcrossreview approve"
+        if standing is not None:
+            how, why = standing()
+            if how is not None:
+                return how
     except OSError as exc:
         raise LLMCrossreviewError(
             f"cannot write the approval state under {state_dir()} ({exc.strerror}). A sandboxed "
@@ -146,11 +159,21 @@ def require(action: Action, confirm: Confirm) -> str:
     try:
         answered = confirm(action.describe(), word)
     except NoTerminal:
+        not_covered = "".join(f"\n  - {reason}" for reason in why)
+        if not_covered:
+            not_covered = f"\n\nNo standing grant covers it:{not_covered}"
+        hint = (
+            "\n\nTo approve several sends ahead of time, run `llmcrossreview grant create` "
+            "in your terminal."
+            if action.kind == "review-run"
+            else ""
+        )
         raise LLMCrossreviewError(
             f"This needs your approval and there is no controlling terminal.\n\n"
             f"{action.describe()}\n\nIn your own terminal, run:\n\n"
             f"    llmcrossreview approve {action.id}\n\nthen run this command again. "
-            "Or run this command yourself in a terminal. Nothing was sent or changed."
+            f"Or run this command yourself in a terminal. Nothing was sent or changed."
+            f"{not_covered}{hint}"
         ) from None
     if not answered:
         raise LLMCrossreviewError("Not approved; nothing was sent or changed.")

@@ -37,6 +37,11 @@ llmcrossreview merge-check ITEM
 Run `review run` from your own terminal. How it decides what counts, what the reviewer can
 read, and the limits: `docs/REVIEW.md`.
 
+To let an agent carry items through their rounds while you are away, approve several sends
+ahead of time with `llmcrossreview grant create` (terminal), and see what to build next with
+`llmcrossreview items` and `next`. A Claude Code skill drives the loop and notifies your phone:
+`docs/AUTOMATION.md`.
+
 `prepare` pins HEAD, the diff base and the policy ref to full hashes. It requires a clean tree
 and runs every gate, then checks the tree and HEAD again. It refuses to write anything if a gate
 fails or the author file has an unfilled, empty, missing, unknown or duplicate section. It then
