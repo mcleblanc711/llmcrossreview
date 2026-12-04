@@ -2,7 +2,9 @@
 
 ``llmcrossreview grant create`` is run by the operator in their own terminal and confirmed at
 ``/dev/tty``. It allows up to ``sends`` paid reviews until it expires, for the listed items (or
-any item), on these **terms**, which a send must match exactly:
+any item), on these **terms**, which a send must match exactly. A **permanent** grant has no
+expiry and, unless ``sends`` is given, no cap on sends; its terms bind just the same, so a
+Codex upgrade or a config edit still stops the next send with the term that differs:
 
 - the clone, the builder and the reviewer, and the contract with its digest;
 - where the policy is read from (``base``, ``head`` or ``bootstrap``), the policy ref, and the
@@ -26,6 +28,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import datetime as dt
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -41,6 +44,8 @@ from .records import dump_json, load_json, now, write_new
 GRANT_ID = re.compile(r"g[0-9a-f]{12}")
 MAX_SENDS = 50
 MAX_HOURS = 7 * 24
+# Record schemas: 1 always has a send cap and an expiry; 2 may have neither (null).
+SCHEMA = 2
 ANY_ITEM = "*"
 CONFIRM_WORD = "grant"
 COVERED_VERIFICATION = ("gates-passed", "gates-none")
@@ -83,24 +88,43 @@ def terms(
 class Grant:
     id: str
     items: tuple[str, ...]
-    sends: int
-    expires_at: str
+    sends: int | None  # None: no cap (permanent grants only)
+    expires_at: str | None  # None: never expires (permanent)
     created_at: str
     terms: Mapping[str, Any]
 
     def covers_item(self, item: str) -> bool:
         return ANY_ITEM in self.items or item in self.items
 
+    @property
+    def permanent(self) -> bool:
+        return self.expires_at is None
+
     def expired(self, at: dt.datetime | None = None) -> bool:
+        if self.expires_at is None:
+            return False
         return (at or _utcnow()) >= _parse_time(self.expires_at)
+
+    @property
+    def sends_text(self) -> str:
+        return "unlimited" if self.sends is None else str(self.sends)
+
+    @property
+    def expires_text(self) -> str:
+        return "never (permanent)" if self.expires_at is None else self.expires_at
 
     def describe(self) -> str:
         items = "any item" if ANY_ITEM in self.items else ", ".join(self.items)
         lines = [
-            f"Approve up to {self.sends} PAID reviews ahead of time  (grant {self.id})",
+            (
+                f"Approve up to {self.sends} PAID reviews ahead of time  (grant {self.id})"
+                if self.sends is not None
+                else f"Approve UNLIMITED PAID reviews ahead of time  (grant {self.id})"
+            ),
             "",
             f"  items       {items}",
-            f"  expires     {self.expires_at}",
+            f"  sends       {self.sends_text}",
+            f"  expires     {self.expires_text}",
         ]
         width = max(len(key) for key in self.terms)
         for key, value in self.terms.items():
@@ -151,21 +175,30 @@ def _new_id(material: Mapping[str, Any]) -> str:
     return "g" + digest[:12]
 
 
-def build(*, items: Sequence[str], sends: int, hours: int, terms_: Mapping[str, Any]) -> Grant:
+def build(
+    *,
+    items: Sequence[str],
+    sends: int | None,
+    hours: int | None,
+    terms_: Mapping[str, Any],
+) -> Grant:
+    """A grant; ``hours=None`` makes it permanent, and only then may ``sends`` be None."""
     if not items:
         raise LLMCrossreviewError("name the items the grant covers (--item), or --any-item.")
-    if not 1 <= sends <= MAX_SENDS:
+    if sends is None and hours is not None:
+        raise LLMCrossreviewError("only a permanent grant may leave --sends unlimited.")
+    if sends is not None and not 1 <= sends <= MAX_SENDS:
         raise LLMCrossreviewError(f"--sends must be between 1 and {MAX_SENDS}.")
-    if not 1 <= hours <= MAX_HOURS:
+    if hours is not None and not 1 <= hours <= MAX_HOURS:
         raise LLMCrossreviewError(f"--hours must be between 1 and {MAX_HOURS}.")
     created = _utcnow()
-    expires = created + dt.timedelta(hours=hours)
+    expires = None if hours is None else _format_time(created + dt.timedelta(hours=hours))
     material = {"items": list(items), "sends": sends, "terms": dict(terms_)}
     return Grant(
         id=_new_id(material),
         items=tuple(dict.fromkeys(items)),
         sends=sends,
-        expires_at=_format_time(expires),
+        expires_at=expires,
         created_at=_format_time(created),
         terms=dict(terms_),
     )
@@ -176,7 +209,7 @@ def create(grant: Grant, confirm: approval.Confirm) -> Grant:
     if not confirm(grant.describe(), CONFIRM_WORD):
         raise LLMCrossreviewError("Not granted; nothing was changed.")
     record = {
-        "schema": 1,
+        "schema": SCHEMA,
         "id": grant.id,
         "items": list(grant.items),
         "sends": grant.sends,
@@ -191,19 +224,29 @@ def create(grant: Grant, confirm: approval.Confirm) -> Grant:
 def _load(path: Path) -> Grant | None:
     try:
         data = load_json(path)
+        schema = data.get("schema")
+        if schema not in (1, SCHEMA) or path.stem != data["id"]:
+            return None
+        sends, expires_at = data["sends"], data["expires_at"]
+        # Only schema 2 may leave either open, and an open cap only on a permanent grant.
+        if schema == 1 and (sends is None or expires_at is None):
+            return None
+        if sends is None and expires_at is not None:
+            return None
+        if sends is not None and (type(sends) is not int or sends < 1):
+            return None
+        if expires_at is not None:
+            _parse_time(str(expires_at))
         grant = Grant(
             id=str(data["id"]),
             items=tuple(str(item) for item in data["items"]),
-            sends=int(data["sends"]),
-            expires_at=str(data["expires_at"]),
+            sends=sends,
+            expires_at=None if expires_at is None else str(expires_at),
             created_at=str(data["created_at"]),
             terms=dict(data["terms"]),
         )
-        _parse_time(grant.expires_at)
-    except (LLMCrossreviewError, KeyError, TypeError, ValueError):
+    except (LLMCrossreviewError, KeyError, TypeError, ValueError, AttributeError):
         return None  # a malformed grant grants nothing
-    if data.get("schema") != 1 or path.stem != grant.id:
-        return None
     return grant
 
 
@@ -275,12 +318,13 @@ def use(
             reasons.append(f"grant {grant.id}: " + "; ".join(why))
             continue
         uses = _uses_dir(grant.id)
-        for number in range(1, grant.sends + 1):
+        numbers = itertools.count(1) if grant.sends is None else range(1, grant.sends + 1)
+        for number in numbers:
             record = {"grant": grant.id, "item": item, "action": action_id, "at": now()}
             try:
                 write_new(uses / f"use-{number}.json", dump_json(record))
             except FileExistsError:
                 continue
-            return f"standing grant {grant.id} (send {number} of {grant.sends})", []
+            return f"standing grant {grant.id} (send {number} of {grant.sends_text})", []
         reasons.append(f"grant {grant.id}: all {grant.sends} sends are used")
     return None, reasons

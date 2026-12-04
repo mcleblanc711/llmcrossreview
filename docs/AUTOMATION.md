@@ -17,6 +17,7 @@ are away.
 
 ```bash
 llmcrossreview grant create --item M03-orders --sends 3 --hours 12   # or --any-item
+llmcrossreview grant create --any-item --permanent                   # no expiry, no send cap
 ```
 
 Run it in the repository, in your own terminal: it shows the terms and asks you to type
@@ -40,7 +41,14 @@ Order of approval: a one-time `llmcrossreview approve <id>` for exactly this sen
 standing grant, then the terminal prompt. The receipt records which, e.g.
 `standing grant g1a2b3c4d5e6 (send 2 of 3)`.
 
-Limits: at most 50 sends and 7 days per grant. Grants live under
+Limits: at most 50 sends and 7 days per grant, unless it is **permanent**. A `--permanent`
+grant never expires, and without `--sends` it has no cap on sends (`--sends N`, at most 50,
+keeps a lifetime cap). Its terms bind exactly as above. So "permanent" means no clock, not "any
+terms": a Codex upgrade, a changed model in `~/.codex/config.toml`, or an edit to
+`.llmcrossreview.toml` stops the next send and names the term that differs. Then revoke it and
+create a new one. `grant list` shows it as `permanent`, with uses counted as `n/∞`, and each
+receipt reads `standing grant g… (send n of unlimited)`. Permanent grants are stored as record
+schema 2; schema-1 grants load as before. Grants live under
 `$XDG_STATE_HOME/llmcrossreview/grants`; each send claims a numbered use file with an exclusive
 create, so concurrent sends can't exceed the count. As with all approval here, this stops
 accidents by cooperating agents. It is not a security boundary.
@@ -74,7 +82,8 @@ ln -s "$PWD/integrations/claude/skills/milestone-review" ~/.claude/skills/milest
 
 1. At your desk, in the project: `claude --remote-control <name>`. The session shows up in the
    Claude app.
-2. In a terminal there: `llmcrossreview grant create --any-item --sends 6 --hours 12`.
+2. In a terminal there: `llmcrossreview grant create --any-item --sends 6 --hours 12`, or once
+   and for good: `llmcrossreview grant create --any-item --permanent`.
 3. From the phone: "build the next milestone and send it for review". Claude follows the skill
    and notifies you at each verdict or stop.
 4. A stop that needs your terminal (a send outside the grant) shows the exact command. Run it

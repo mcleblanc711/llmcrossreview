@@ -340,9 +340,13 @@ def cmd_grant(args: argparse.Namespace) -> int:
             _out("No active standing grants.")
         for grant in found:
             items = "any item" if grants.ANY_ITEM in grant.items else ", ".join(grant.items)
-            state = "EXPIRED" if grant.expired() else f"expires {grant.expires_at}"
+            if grant.permanent:
+                state = "permanent"
+            else:
+                state = "EXPIRED" if grant.expired() else f"expires {grant.expires_at}"
+            cap = "\u221e" if grant.sends is None else grant.sends
             _out(
-                f"{grant.id}  {grants.used(grant.id)}/{grant.sends} sends used  {state}  "
+                f"{grant.id}  {grants.used(grant.id)}/{cap} sends used  {state}  "
                 f"{items}  model {grant.terms.get('model')}, effort "
                 f"{grant.terms.get('effort') or 'default'}"
             )
@@ -351,6 +355,12 @@ def cmd_grant(args: argparse.Namespace) -> int:
         grants.revoke(args.grant_id)
         _out(f"Revoked {args.grant_id}. Sends already made are unaffected.")
         return 0
+    if args.permanent:
+        hours = None
+    elif args.sends is None:
+        raise LLMCrossreviewError("--sends is required unless the grant is --permanent.")
+    else:
+        hours = args.hours
     git = Git.discover()
     if args.any_item:
         items = [grants.ANY_ITEM]
@@ -361,7 +371,7 @@ def cmd_grant(args: argparse.Namespace) -> int:
         git,
         items=items,
         sends=args.sends,
-        hours=args.hours,
+        hours=hours,
         policy_from=args.policy_from,
         builder=args.builder,
         reviewer=args.reviewer,
@@ -371,7 +381,14 @@ def cmd_grant(args: argparse.Namespace) -> int:
         allow_global_instructions=args.allow_global_instructions,
     )
     grants.create(grant, approval.tty_confirm)
-    _out(f"Granted {grant.id}: up to {grant.sends} paid reviews until {grant.expires_at}.")
+    if grant.permanent:
+        _out(
+            f"Granted {grant.id}: {grant.sends_text} paid reviews, permanent. It stops covering "
+            "sends when a term changes (model, Codex version, config); revoke it with "
+            f"`llmcrossreview grant revoke {grant.id}`."
+        )
+    else:
+        _out(f"Granted {grant.id}: up to {grant.sends} paid reviews until {grant.expires_at}.")
     return 0
 
 
@@ -571,8 +588,14 @@ def build_parser() -> argparse.ArgumentParser:
     which = g_create.add_mutually_exclusive_group(required=True)
     which.add_argument("--item", action="append", metavar="ID", help="repeat for each item")
     which.add_argument("--any-item", action="store_true")
-    g_create.add_argument("--sends", type=_positive, required=True, help="most paid reviews")
-    g_create.add_argument("--hours", type=_positive, required=True, help="until it expires")
+    g_create.add_argument(
+        "--sends", type=_positive, help="most paid reviews (optional with --permanent: unlimited)"
+    )
+    lifetime = g_create.add_mutually_exclusive_group(required=True)
+    lifetime.add_argument("--hours", type=_positive, help="until it expires")
+    lifetime.add_argument(
+        "--permanent", action="store_true", help="never expires; revoke with `grant revoke`"
+    )
     g_create.add_argument("--builder", choices=ADAPTERS)
     g_create.add_argument("--reviewer", choices=ADAPTERS)
     g_create.add_argument("--model")

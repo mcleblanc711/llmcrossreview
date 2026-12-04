@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from pathlib import Path
 
@@ -20,8 +21,8 @@ def no_terminal(_text: str, _word: str) -> bool:
     raise approval.NoTerminal("no terminal")
 
 
-def grant(repo: Repo, *, items: tuple[str, ...] = (ITEM,), sends: int = 3, hours: int = 24,
-          **options: object) -> grants.Grant:  # fmt: skip
+def grant(repo: Repo, *, items: tuple[str, ...] = (ITEM,), sends: int | None = 3,
+          hours: int | None = 24, **options: object) -> grants.Grant:  # fmt: skip
     made = run.new_grant(repo.g, items=list(items), sends=sends, hours=hours, **options)  # type: ignore[arg-type]
     return grants.create(made, lambda _text, _word: True)
 
@@ -233,6 +234,151 @@ def test_the_cli_cannot_create_a_grant_without_a_terminal(
     assert grants.active() == []
 
 
+# -- permanent grants ---------------------------------------------------------------------
+
+
+def test_a_permanent_grant_never_expires_and_counts_unlimited_sends(
+    repo: Repo, fake_codex: FakeCodex, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = grant(repo, sends=None, hours=None, items=(grants.ANY_ITEM,))
+    assert made.permanent and made.expires_at is None and made.sends is None
+    record = json.loads((grants.grants_dir() / "active" / f"{made.id}.json").read_text())
+    assert record["schema"] == 2 and record["sends"] is None and record["expires_at"] is None
+
+    fake_codex.set(verdict="CHANGES REQUESTED")
+    first = repo.send(repo.prepared().request_path, confirm=no_terminal)
+    assert approved_by(first) == f"standing grant {made.id} (send 1 of unlimited)"
+
+    # years later, and well past what a bounded grant may allow
+    far = grants._utcnow() + dt.timedelta(days=3650)
+    monkeypatch.setattr(grants, "_utcnow", lambda: far)
+    assert not made.expired()
+    uses = grants._uses_dir(made.id)
+    for number in range(2, grants.MAX_SENDS + 2):
+        (uses / f"use-{number}.json").write_text("{}")
+    repo.write("src/app.txt", "hello, fixed\n")
+    repo.commit("fix")
+    fake_codex.set(verdict="APPROVE")
+    later = repo.send(repo.prepared().request_path, confirm=no_terminal)
+    assert later.state == accept.ACCEPTED, later.reasons
+    assert approved_by(later) == (
+        f"standing grant {made.id} (send {grants.MAX_SENDS + 2} of unlimited)"
+    )
+    assert grants.used(made.id) == grants.MAX_SENDS + 2
+
+
+def test_a_capped_permanent_grant_still_stops_at_its_cap(repo: Repo, fake_codex: FakeCodex) -> None:
+    made = grant(repo, sends=1, hours=None)
+    assert made.permanent and made.sends == 1
+    fake_codex.set(verdict="CHANGES REQUESTED")
+    assert approved_by(repo.send(repo.prepared().request_path, confirm=no_terminal)) == (
+        f"standing grant {made.id} (send 1 of 1)"
+    )
+    repo.write("src/app.txt", "hello, fixed\n")
+    repo.commit("fix")
+    assert "all 1 sends are used" in refused(
+        repo, repo.prepared().request_path, "no controlling terminal"
+    )
+
+
+def test_a_permanent_grant_still_binds_its_terms(repo: Repo, fake_codex: FakeCodex) -> None:
+    grant(repo, sends=None, hours=None, policy_from="head")
+    repo.write(".gitignore", ".llmcrossreview/\nprivate/\n")
+    repo.write(
+        ".llmcrossreview.toml",
+        config_text() + "\n[reviewer.codex]\nreadable_ignored = ['private']\n",
+    )
+    repo.commit("the branch widens what the reviewer reads")
+    request = repo.prepared(policy_from="head").request_path
+    assert "policy_config_sha256 differs" in refused(repo, request, "no controlling terminal")
+    assert fake_codex.calls("exec") == []
+
+
+def test_only_a_permanent_grant_may_leave_sends_unlimited() -> None:
+    with pytest.raises(LLMCrossreviewError, match="only a permanent grant"):
+        grants.build(items=[ITEM], sends=None, hours=4, terms_={})
+    with pytest.raises(LLMCrossreviewError, match="between"):
+        grants.build(items=[ITEM], sends=grants.MAX_SENDS + 1, hours=None, terms_={})
+
+
+def test_the_permanent_terms_are_shown_to_the_operator() -> None:
+    made = grants.build(items=[ITEM], sends=None, hours=None, terms_={"clone": "/x/.git"})
+    text = made.describe()
+    assert "UNLIMITED PAID reviews" in text
+    assert "expires     never (permanent)" in text and "sends       unlimited" in text
+
+
+@pytest.mark.parametrize(
+    ("schema", "sends", "expires_at"),
+    [
+        (1, None, "2030-01-01T00:00:00Z"),  # schema 1 never had open fields
+        (1, 3, None),
+        (2, None, "2030-01-01T00:00:00Z"),  # unlimited sends only when permanent
+        (2, "3", None),
+        (2, True, None),
+        (2, 0, None),
+        (2, 3, "soon"),
+        (3, 3, None),
+    ],
+)
+def test_a_malformed_permanent_record_grants_nothing(
+    schema: int, sends: object, expires_at: object
+) -> None:
+    made = grants.create(
+        grants.build(items=[ITEM], sends=None, hours=None, terms_={"clone": "/x/.git"}),
+        lambda _t, _w: True,
+    )
+    path = grants.grants_dir() / "active" / f"{made.id}.json"
+    data = json.loads(path.read_text())
+    data.update(schema=schema, sends=sends, expires_at=expires_at)
+    path.write_text(json.dumps(data))
+    assert grants.active() == []
+
+
+def test_a_schema_1_record_still_loads() -> None:
+    made = grants.create(
+        grants.build(items=[ITEM], sends=2, hours=4, terms_={"clone": "/x/.git"}),
+        lambda _t, _w: True,
+    )
+    path = grants.grants_dir() / "active" / f"{made.id}.json"
+    data = json.loads(path.read_text())
+    data["schema"] = 1
+    path.write_text(json.dumps(data))
+    assert [g.id for g in grants.active()] == [made.id]
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (("--permanent", "--hours", "4"), "not allowed with"),
+        (("--sends", "2"), "one of the arguments"),
+        (("--hours", "4"), "--sends is required"),
+    ],
+)
+def test_the_cli_checks_the_grant_lifetime(
+    repo: Repo, fake_codex: FakeCodex, args: tuple[str, ...], message: str
+) -> None:
+    result = repo.cli("grant", "create", "--any-item", *args)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert message in result.stderr
+    assert grants.active() == []
+
+
+def test_the_cli_cannot_create_a_permanent_grant_without_a_terminal(
+    repo: Repo, fake_codex: FakeCodex
+) -> None:
+    result = repo.cli("grant", "create", "--any-item", "--permanent")
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "terminal" in result.stderr
+    assert grants.active() == []
+
+
+def test_grant_list_shows_a_permanent_grant(repo: Repo, fake_codex: FakeCodex) -> None:
+    made = grant(repo, sends=None, hours=None, items=(grants.ANY_ITEM,))
+    out = repo.cli("grant", "list").stdout
+    assert f"{made.id}  0/\u221e sends used  permanent  any item" in out
+
+
 # -- items and next -----------------------------------------------------------------------
 
 
@@ -296,7 +442,7 @@ def test_a_grant_file_that_does_not_match_itself_grants_nothing(tamper: str) -> 
     path = grants.grants_dir() / "active" / f"{made.id}.json"
     if tamper == "schema":
         data = json.loads(path.read_text())
-        data["schema"] = 2
+        data["schema"] = grants.SCHEMA + 1  # a schema this version does not know
         path.write_text(json.dumps(data))
     else:
         path.rename(path.with_name("g000000000000.json"))
