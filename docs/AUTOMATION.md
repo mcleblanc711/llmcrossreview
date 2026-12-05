@@ -18,6 +18,7 @@ are away.
 ```bash
 llmcrossreview grant create --item M03-orders --sends 3 --hours 12   # or --any-item
 llmcrossreview grant create --any-item --permanent                   # no expiry, no send cap
+llmcrossreview grant create --any-item --permanent --check-in-after 3 --max-rounds 5
 ```
 
 Run it in the repository, in your own terminal: it shows the terms and asks you to type
@@ -53,6 +54,39 @@ schema 2; schema-1 grants load as before. Grants live under
 create, so concurrent sends can't exceed the count. As with all approval here, this stops
 accidents by cooperating agents. It is not a security boundary.
 
+## Round limits
+
+A grant also bounds how many rounds of one cycle it carries on its own. You set two numbers when
+you create it: `--check-in-after` (default 3) and `--max-rounds` (default 5, at most 20), with
+`1 ≤ check-in ≤ max`. For a send of round R:
+
+| Round | The grant covers it when |
+|---|---|
+| R ≤ check-in | always (the other terms permitting) |
+| check-in < R ≤ max | `review run --confirmed-round R` is passed. The builder asks once at the check-in; one "continue" covers every round up to max |
+| R > max | `--confirmed-round R`, after the builder asked you about **this** round |
+
+Rounds count per cycle; a new cycle needs `review reassign`, which is a terminal approval. The
+tool cannot see the chat: `--confirmed-round` is the builder's statement that you confirmed the
+round, and it must equal the request's round. It turns going on into a deliberate, recorded
+step instead of something the loop drifts into. Like the rest of approval here, it stops
+accidents by cooperating agents; it is not a security boundary. A one-time `approve` at your
+terminal still covers any single send whatever its round.
+
+Without the flag, a send past a limit stops and names it:
+
+```
+No standing grant covers it:
+  - grant g1a2b3c4d5e6: round 6 is past the cap of 5 rounds per cycle: ask the user in chat
+    about this round; if they confirm, send again with --confirmed-round 6
+```
+
+`review run --dry-run` prints a `round limits:` line per grant, and the receipt records a
+confirmed round, e.g. `standing grant g… (send 7 of unlimited; round 6 past cap 5, confirmed in
+chat)`. `grant list` shows the limits as `rounds 3/5`. Grants are stored as record schema 3.
+Grants made before round limits (schemas 1 and 2) load with the defaults 3 and 5. That narrows
+what they cover, so it cannot spend more than before; recreate one to choose other limits.
+
 ## Which item next
 
 `llmcrossreview items` lists the spec in order with each item's state: `not reviewed`,
@@ -69,8 +103,9 @@ records, like `merge-check`.
 `integrations/claude/skills/milestone-review/SKILL.md` tells Claude, as builder, how to run the
 loop: build, gates, author file, prepare, dry run, send under a grant, wait, reproduce and fix
 findings, next round, `merge-check`, next item. It stops and sends a push notification when it
-needs you: no grant covers a send, a reply was not accepted, round 3 still asks for changes, or
-an approved item needs landing. It never approves, grants, pushes or merges.
+needs you: no grant covers a send, a reply was not accepted, the next round is past the
+grant's check-in point or cap (it asks in chat; see Round limits), or an approved item needs
+landing. It never approves, grants, pushes or merges.
 
 Install it for your user (every repository) or one project:
 

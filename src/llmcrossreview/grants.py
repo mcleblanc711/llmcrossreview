@@ -16,6 +16,14 @@ Codex upgrade or a config edit still stops the next send with the term that diff
 The commit, round and request may differ: that is what lets the review loop go on without a
 terminal. A grant never covers a same-model review or a request whose gates were not run.
 
+**Round limits** (per cycle) bound how far a grant carries the loop on its own. Rounds up to
+``check_in_after`` are covered as above. A later round is covered only when the send says the
+user confirmed that very round (``review run --confirmed-round N``): the builder asks in chat
+at the check-in point, where one "continue" covers rounds up to ``max_rounds``, and again before
+every round past ``max_rounds``. The tool can't see the chat; the flag makes going on a
+deliberate, recorded step instead of something the loop drifts into. Grants made before round
+limits existed (schemas 1 and 2) get the defaults.
+
 The grant file is written once and never changed. Each send claims the next numbered use file
 with an exclusive create, so no more than ``sends`` reviews can be sent however many run at
 once. Revoking renames the grant away. As with every approval here, this stops accidents by
@@ -44,8 +52,12 @@ from .records import dump_json, load_json, now, write_new
 GRANT_ID = re.compile(r"g[0-9a-f]{12}")
 MAX_SENDS = 50
 MAX_HOURS = 7 * 24
-# Record schemas: 1 always has a send cap and an expiry; 2 may have neither (null).
-SCHEMA = 2
+# Record schemas: 1 always has a send cap and an expiry; 2 may have neither (null); 3 adds
+# the round limits, which 1 and 2 take from the defaults.
+SCHEMA = 3
+DEFAULT_CHECK_IN_AFTER = 3
+DEFAULT_MAX_ROUNDS = 5
+MAX_ROUNDS = 20
 ANY_ITEM = "*"
 CONFIRM_WORD = "grant"
 COVERED_VERIFICATION = ("gates-passed", "gates-none")
@@ -92,6 +104,8 @@ class Grant:
     expires_at: str | None  # None: never expires (permanent)
     created_at: str
     terms: Mapping[str, Any]
+    check_in_after: int = DEFAULT_CHECK_IN_AFTER
+    max_rounds: int = DEFAULT_MAX_ROUNDS
 
     def covers_item(self, item: str) -> bool:
         return ANY_ITEM in self.items or item in self.items
@@ -125,6 +139,8 @@ class Grant:
             f"  items       {items}",
             f"  sends       {self.sends_text}",
             f"  expires     {self.expires_text}",
+            f"  rounds      check in after {self.check_in_after}, at most {self.max_rounds} per "
+            "cycle; later rounds only when you confirm them in chat",
         ]
         width = max(len(key) for key in self.terms)
         for key, value in self.terms.items():
@@ -175,12 +191,22 @@ def _new_id(material: Mapping[str, Any]) -> str:
     return "g" + digest[:12]
 
 
+def _limits_valid(check_in_after: object, max_rounds: object) -> bool:
+    return (
+        type(check_in_after) is int
+        and type(max_rounds) is int
+        and 1 <= check_in_after <= max_rounds <= MAX_ROUNDS
+    )
+
+
 def build(
     *,
     items: Sequence[str],
     sends: int | None,
     hours: int | None,
     terms_: Mapping[str, Any],
+    check_in_after: int = DEFAULT_CHECK_IN_AFTER,
+    max_rounds: int = DEFAULT_MAX_ROUNDS,
 ) -> Grant:
     """A grant; ``hours=None`` makes it permanent, and only then may ``sends`` be None."""
     if not items:
@@ -191,6 +217,11 @@ def build(
         raise LLMCrossreviewError(f"--sends must be between 1 and {MAX_SENDS}.")
     if hours is not None and not 1 <= hours <= MAX_HOURS:
         raise LLMCrossreviewError(f"--hours must be between 1 and {MAX_HOURS}.")
+    if not _limits_valid(check_in_after, max_rounds):
+        raise LLMCrossreviewError(
+            f"round limits must satisfy 1 <= --check-in-after <= --max-rounds <= {MAX_ROUNDS} "
+            f"(got {check_in_after} and {max_rounds})."
+        )
     created = _utcnow()
     expires = None if hours is None else _format_time(created + dt.timedelta(hours=hours))
     material = {"items": list(items), "sends": sends, "terms": dict(terms_)}
@@ -201,6 +232,8 @@ def build(
         expires_at=expires,
         created_at=_format_time(created),
         terms=dict(terms_),
+        check_in_after=check_in_after,
+        max_rounds=max_rounds,
     )
 
 
@@ -215,6 +248,8 @@ def create(grant: Grant, confirm: approval.Confirm) -> Grant:
         "sends": grant.sends,
         "expires_at": grant.expires_at,
         "created_at": grant.created_at,
+        "check_in_after": grant.check_in_after,
+        "max_rounds": grant.max_rounds,
         "terms": dict(grant.terms),
     }
     write_new(_grant_path(grant.id), dump_json(record))
@@ -225,7 +260,7 @@ def _load(path: Path) -> Grant | None:
     try:
         data = load_json(path)
         schema = data.get("schema")
-        if schema not in (1, SCHEMA) or path.stem != data["id"]:
+        if schema not in (1, 2, SCHEMA) or path.stem != data["id"]:
             return None
         sends, expires_at = data["sends"], data["expires_at"]
         # Only schema 2 may leave either open, and an open cap only on a permanent grant.
@@ -237,6 +272,12 @@ def _load(path: Path) -> Grant | None:
             return None
         if expires_at is not None:
             _parse_time(str(expires_at))
+        if schema == SCHEMA:
+            check_in_after, max_rounds = data["check_in_after"], data["max_rounds"]
+            if not _limits_valid(check_in_after, max_rounds):
+                return None
+        else:  # made before round limits existed: the defaults narrow it
+            check_in_after, max_rounds = DEFAULT_CHECK_IN_AFTER, DEFAULT_MAX_ROUNDS
         grant = Grant(
             id=str(data["id"]),
             items=tuple(str(item) for item in data["items"]),
@@ -244,6 +285,8 @@ def _load(path: Path) -> Grant | None:
             expires_at=None if expires_at is None else str(expires_at),
             created_at=str(data["created_at"]),
             terms=dict(data["terms"]),
+            check_in_after=check_in_after,
+            max_rounds=max_rounds,
         )
     except (LLMCrossreviewError, KeyError, TypeError, ValueError, AttributeError):
         return None  # a malformed grant grants nothing
@@ -291,6 +334,50 @@ def differences(grant: Grant, item: str, send_terms: Mapping[str, Any]) -> list[
     return reasons
 
 
+def round_gate(grant: Grant, round_: int, confirmed_round: int | None) -> tuple[str | None, str]:
+    """``(reason, note)``: why ``grant`` does not cover round ``round_``, or None and a note.
+
+    The note is empty within the check-in point, and names the limit a confirmed round passed.
+    """
+    if round_ <= grant.check_in_after:
+        return None, ""
+    if round_ > grant.max_rounds:
+        limit = f"cap {grant.max_rounds}"
+        why = (
+            f"round {round_} is past the cap of {grant.max_rounds} round"
+            f"{'' if grant.max_rounds == 1 else 's'} per cycle: ask the user in chat about this "
+            "round"
+        )
+    else:
+        limit = f"check-in {grant.check_in_after}"
+        why = (
+            f"round {round_} is past the check-in point ({grant.check_in_after}): ask the user "
+            f'in chat (one "continue" covers rounds up to {grant.max_rounds})'
+        )
+    if confirmed_round == round_:
+        return None, f"round {round_} past {limit}, confirmed in chat"
+    return f"{why}; if they confirm, send again with --confirmed-round {round_}", ""
+
+
+def round_report(round_: int, confirmed_round: int | None, clone: str) -> list[str]:
+    """What each active grant for ``clone`` says about round ``round_``; for a dry run."""
+    lines = []
+    for grant in active():
+        if grant.terms.get("clone") != clone:
+            continue
+        why, note = round_gate(grant, round_, confirmed_round)
+        if why is not None:
+            lines.append(f"grant {grant.id}: {why}")
+        elif note:
+            lines.append(f"grant {grant.id}: {note}")
+        else:
+            lines.append(
+                f"grant {grant.id}: round {round_} is within the check-in point "
+                f"({grant.check_in_after}; cap {grant.max_rounds})"
+            )
+    return lines
+
+
 def use(
     *,
     item: str,
@@ -298,6 +385,8 @@ def use(
     send_terms: Mapping[str, Any],
     verification: str,
     same_model: bool,
+    round_: int,
+    confirmed_round: int | None,
 ) -> tuple[str | None, list[str]]:
     """Claim one send from a grant that covers it.
 
@@ -314,6 +403,9 @@ def use(
         return None, [f"a standing grant never covers a request that is {verification}"]
     for grant in candidates:
         why = differences(grant, item, send_terms)
+        past, note = round_gate(grant, round_, confirmed_round)
+        if past is not None:
+            why.append(past)
         if why:
             reasons.append(f"grant {grant.id}: " + "; ".join(why))
             continue
@@ -325,6 +417,7 @@ def use(
                 write_new(uses / f"use-{number}.json", dump_json(record))
             except FileExistsError:
                 continue
-            return f"standing grant {grant.id} (send {number} of {grant.sends_text})", []
+            extra = f"; {note}" if note else ""
+            return f"standing grant {grant.id} (send {number} of {grant.sends_text}{extra})", []
         reasons.append(f"grant {grant.id}: all {grant.sends} sends are used")
     return None, reasons

@@ -42,6 +42,8 @@ class RunOptions:
     effort: str | None = None
     timeout_s: int | None = None
     allow_global_instructions: bool = False
+    # The round the user confirmed in chat, for a standing grant past its check-in or cap.
+    confirmed_round: int | None = None
 
 
 @dataclass(frozen=True)
@@ -87,6 +89,7 @@ class RunPlan:
     global_instructions: tuple[tuple[str, str], ...]
     action: approval.Action
     terms: dict[str, Any]  # what a standing grant must match
+    round_limits: tuple[str, ...] = ()  # what each standing grant says about this round
 
 
 @dataclass(frozen=True)
@@ -256,6 +259,11 @@ def plan(git: Git, options: RunOptions) -> RunPlan:
     request_file, manifest_path = locate(options.request.resolve())
     manifest_bytes = _read(manifest_path, "manifest")
     pins = read_pins(_parse_manifest(manifest_bytes, manifest_path))
+    if options.confirmed_round is not None and options.confirmed_round != pins.round:
+        raise LLMCrossreviewError(
+            f"--confirmed-round {options.confirmed_round} does not match this request, which is "
+            f"cycle {pins.cycle} round {pins.round}; nothing was sent."
+        )
 
     contract = contracts.load(pins.contract_id)
     if contract.digest != pins.contract_digest:
@@ -384,6 +392,9 @@ def plan(git: Git, options: RunOptions) -> RunPlan:
         global_instructions=instructions,
         action=action,
         terms=terms,
+        round_limits=tuple(
+            grants.round_report(pins.round, options.confirmed_round, str(git.common_dir()))
+        ),
     )
 
 
@@ -411,6 +422,8 @@ def send(git: Git, options: RunOptions, *, confirm: approval.Confirm) -> Sent:
                 send_terms=shown.terms,
                 verification=shown.pins.verification_state,
                 same_model=shown.pins.same_model,
+                round_=shown.pins.round,
+                confirmed_round=options.confirmed_round,
             ),
         )
         # Everything again, with a fresh snapshot of what must be denied.
@@ -436,6 +449,8 @@ def new_grant(
     effort: str | None = None,
     timeout_s: int | None = None,
     allow_global_instructions: bool = False,
+    check_in_after: int = grants.DEFAULT_CHECK_IN_AFTER,
+    max_rounds: int = grants.DEFAULT_MAX_ROUNDS,
 ) -> grants.Grant:
     """A standing grant on the terms a send from this clone would have now. Stores nothing."""
     head = git.resolve_commit("HEAD", label="HEAD")
@@ -476,7 +491,14 @@ def new_grant(
         readable_ignored=config.codex.readable_ignored,
         global_instructions=instructions,
     )
-    return grants.build(items=items, sends=sends, hours=hours, terms_=terms)
+    return grants.build(
+        items=items,
+        sends=sends,
+        hours=hours,
+        terms_=terms,
+        check_in_after=check_in_after,
+        max_rounds=max_rounds,
+    )
 
 
 def _parse_manifest(data: bytes, path: Path) -> dict[str, Any]:

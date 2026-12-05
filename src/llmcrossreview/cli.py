@@ -260,11 +260,14 @@ def cmd_review_run(args: argparse.Namespace) -> int:
         effort=args.effort,
         timeout_s=args.timeout,
         allow_global_instructions=args.allow_global_instructions,
+        confirmed_round=args.confirmed_round,
     )
     if args.dry_run:
         planned = run.dry_run(git, options)
         for check in planned.checks:
             _out(f"preflight: {check}")
+        for line in planned.round_limits:
+            _out(f"round limits: {line}")
         _out()
         _out(planned.action.describe())
         _out("\nDry run: nothing was sent and nothing was spent.")
@@ -347,7 +350,8 @@ def cmd_grant(args: argparse.Namespace) -> int:
             cap = "\u221e" if grant.sends is None else grant.sends
             _out(
                 f"{grant.id}  {grants.used(grant.id)}/{cap} sends used  {state}  "
-                f"{items}  model {grant.terms.get('model')}, effort "
+                f"rounds {grant.check_in_after}/{grant.max_rounds}  {items}  "
+                f"model {grant.terms.get('model')}, effort "
                 f"{grant.terms.get('effort') or 'default'}"
             )
         return 0
@@ -379,6 +383,8 @@ def cmd_grant(args: argparse.Namespace) -> int:
         effort=args.effort,
         timeout_s=args.timeout,
         allow_global_instructions=args.allow_global_instructions,
+        check_in_after=args.check_in_after,
+        max_rounds=args.max_rounds,
     )
     grants.create(grant, approval.tty_confirm)
     if grant.permanent:
@@ -564,6 +570,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="send although $CODEX_HOME/AGENTS.md reaches the reviewer (labelled)",
     )
+    run_parser.add_argument(
+        "--confirmed-round",
+        type=_positive,
+        metavar="N",
+        help="the user confirmed round N in chat (a standing grant past its check-in or cap)",
+    )
     run_parser.set_defaults(func=cmd_review_run)
 
     status_parser = review_sub.add_parser("status", help="rounds, locks and jobs of an item")
@@ -602,6 +614,21 @@ def build_parser() -> argparse.ArgumentParser:
     g_create.add_argument("--effort")
     g_create.add_argument("--timeout", type=_positive, metavar="SECONDS")
     g_create.add_argument("--allow-global-instructions", action="store_true")
+    g_create.add_argument(
+        "--check-in-after",
+        type=_positive,
+        default=grants.DEFAULT_CHECK_IN_AFTER,
+        metavar="N",
+        help=f"later rounds need a chat confirmation (default {grants.DEFAULT_CHECK_IN_AFTER})",
+    )
+    g_create.add_argument(
+        "--max-rounds",
+        type=_positive,
+        default=grants.DEFAULT_MAX_ROUNDS,
+        metavar="N",
+        help="past it, each round needs its own chat confirmation "
+        f"(default {grants.DEFAULT_MAX_ROUNDS}; at most {grants.MAX_ROUNDS})",
+    )
     _policy_flag(g_create)
     g_list = grant_sub.add_parser("list")
     g_revoke = grant_sub.add_parser("revoke")
