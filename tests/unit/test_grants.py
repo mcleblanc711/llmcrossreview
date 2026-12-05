@@ -186,7 +186,7 @@ def test_no_more_than_the_granted_sends_can_be_claimed() -> None:
     )
     results = [
         grants.use(item=ITEM, action_id="a" * 20, send_terms=terms, verification="gates-passed",
-                   same_model=False)[0]
+                   same_model=False, round_=1, confirmed_round=None)[0]
         for _ in range(3)
     ]  # fmt: skip
     assert results[:2] == [
@@ -243,7 +243,7 @@ def test_a_permanent_grant_never_expires_and_counts_unlimited_sends(
     made = grant(repo, sends=None, hours=None, items=(grants.ANY_ITEM,))
     assert made.permanent and made.expires_at is None and made.sends is None
     record = json.loads((grants.grants_dir() / "active" / f"{made.id}.json").read_text())
-    assert record["schema"] == 2 and record["sends"] is None and record["expires_at"] is None
+    assert record["schema"] == 3 and record["sends"] is None and record["expires_at"] is None
 
     fake_codex.set(verdict="CHANGES REQUESTED")
     first = repo.send(repo.prepared().request_path, confirm=no_terminal)
@@ -318,7 +318,7 @@ def test_the_permanent_terms_are_shown_to_the_operator() -> None:
         (2, True, None),
         (2, 0, None),
         (2, 3, "soon"),
-        (3, 3, None),
+        (4, 3, None),
     ],
 )
 def test_a_malformed_permanent_record_grants_nothing(
@@ -376,7 +376,151 @@ def test_the_cli_cannot_create_a_permanent_grant_without_a_terminal(
 def test_grant_list_shows_a_permanent_grant(repo: Repo, fake_codex: FakeCodex) -> None:
     made = grant(repo, sends=None, hours=None, items=(grants.ANY_ITEM,))
     out = repo.cli("grant", "list").stdout
-    assert f"{made.id}  0/\u221e sends used  permanent  any item" in out
+    assert f"{made.id}  0/\u221e sends used  permanent  rounds 3/5  any item" in out
+
+
+# -- round limits -------------------------------------------------------------------------
+
+
+def next_round(repo: Repo, text: str) -> Path:
+    """Fix something, commit, and prepare the next round's request."""
+    repo.write("src/app.txt", text)
+    repo.commit(text)
+    return repo.prepared().request_path
+
+
+def test_a_grant_covers_rounds_up_to_its_check_in(repo: Repo, fake_codex: FakeCodex) -> None:
+    made = grant(repo, sends=None, hours=None, check_in_after=2, max_rounds=3)
+    fake_codex.set(verdict="CHANGES REQUESTED")
+    first = repo.send(repo.prepared().request_path, confirm=no_terminal)
+    second = repo.send(next_round(repo, "fix 1\n"), confirm=no_terminal)
+    assert approved_by(first) == f"standing grant {made.id} (send 1 of unlimited)"
+    assert approved_by(second) == f"standing grant {made.id} (send 2 of unlimited)"
+
+    # round 3 is past the check-in: not covered until the user confirms it in chat
+    request = next_round(repo, "fix 2\n")
+    calls = len(fake_codex.calls("exec"))
+    text = refused(repo, request, "no controlling terminal")
+    assert "round 3 is past the check-in point (2)" in text
+    assert "--confirmed-round 3" in text
+    assert len(fake_codex.calls("exec")) == calls
+    assert grants.used(made.id) == 2
+
+    third = repo.send(request, confirm=no_terminal, confirmed_round=3)
+    assert third.state == accept.ACCEPTED, third.reasons
+    assert approved_by(third) == (
+        f"standing grant {made.id} (send 3 of unlimited; round 3 past check-in 2, "
+        "confirmed in chat)"
+    )
+
+
+def test_a_round_past_the_cap_needs_its_own_confirmation(repo: Repo, fake_codex: FakeCodex) -> None:
+    made = grant(repo, sends=None, hours=None, check_in_after=1, max_rounds=1)
+    fake_codex.set(verdict="CHANGES REQUESTED")
+    repo.send(repo.prepared().request_path, confirm=no_terminal)
+    request = next_round(repo, "fix 1\n")
+    text = refused(repo, request, "no controlling terminal")
+    assert "round 2 is past the cap of 1 round per cycle" in text
+    status = repo.send(request, confirm=no_terminal, confirmed_round=2)
+    assert approved_by(status) == (
+        f"standing grant {made.id} (send 2 of unlimited; round 2 past cap 1, confirmed in chat)"
+    )
+
+
+def test_a_confirmation_for_another_round_is_refused(repo: Repo, fake_codex: FakeCodex) -> None:
+    grant(repo, sends=None, hours=None)
+    calls = len(fake_codex.calls("exec"))
+    with pytest.raises(LLMCrossreviewError, match="--confirmed-round 5 .* round 1"):
+        repo.send(repo.prepared().request_path, confirm=no_terminal, confirmed_round=5)
+    with pytest.raises(LLMCrossreviewError, match="--confirmed-round 5 .* round 1"):
+        run.dry_run(repo.g, run.RunOptions(request=repo.prepared().request_path, confirmed_round=5))
+    assert len(fake_codex.calls("exec")) == calls
+
+
+def test_the_dry_run_names_the_round_limit(repo: Repo, fake_codex: FakeCodex) -> None:
+    made = grant(repo, sends=None, hours=None, check_in_after=1, max_rounds=1)
+    fake_codex.set(verdict="CHANGES REQUESTED")
+    repo.send(repo.prepared().request_path, confirm=no_terminal)
+    request = next_round(repo, "fix 1\n")
+    out = repo.cli("review", "run", str(request), "--dry-run")
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert f"round limits: grant {made.id}: round 2 is past the cap of 1" in out.stdout
+    ok = repo.cli("review", "run", str(request), "--dry-run", "--confirmed-round", "2")
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert f"round limits: grant {made.id}: round 2 past cap 1, confirmed in chat" in ok.stdout
+
+
+def test_an_older_grant_gets_the_default_round_limits() -> None:
+    made = grants.create(
+        grants.build(items=[ITEM], sends=None, hours=None, terms_={"clone": "/x/.git"}),
+        lambda _t, _w: True,
+    )
+    path = grants.grants_dir() / "active" / f"{made.id}.json"
+    data = json.loads(path.read_text())
+    data["schema"] = 2
+    del data["check_in_after"], data["max_rounds"]
+    path.write_text(json.dumps(data))
+    [loaded] = grants.active()
+    assert (
+        (loaded.check_in_after, loaded.max_rounds)
+        == (
+            grants.DEFAULT_CHECK_IN_AFTER,
+            grants.DEFAULT_MAX_ROUNDS,
+        )
+        == (3, 5)
+    )
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [{}, {"check_in_after": 0}, {"max_rounds": "5"}, {"check_in_after": True},
+     {"check_in_after": 4, "max_rounds": 3}, {"max_rounds": grants.MAX_ROUNDS + 1}],
+)  # fmt: skip
+def test_a_schema_3_record_with_bad_round_limits_grants_nothing(limits: dict) -> None:
+    made = grants.create(
+        grants.build(items=[ITEM], sends=1, hours=1, terms_={"clone": "/x/.git"}),
+        lambda _t, _w: True,
+    )
+    path = grants.grants_dir() / "active" / f"{made.id}.json"
+    data = json.loads(path.read_text())
+    del data["check_in_after"], data["max_rounds"]
+    data.update(limits)
+    path.write_text(json.dumps(data))
+    assert grants.active() == []
+
+
+@pytest.mark.parametrize(
+    ("check_in_after", "max_rounds"), [(0, 5), (4, 3), (3, grants.MAX_ROUNDS + 1)]
+)
+def test_round_limits_are_checked_when_granting(check_in_after: int, max_rounds: int) -> None:
+    with pytest.raises(LLMCrossreviewError, match="round"):
+        grants.build(
+            items=[ITEM], sends=1, hours=1, terms_={},
+            check_in_after=check_in_after, max_rounds=max_rounds,
+        )  # fmt: skip
+
+
+def test_the_round_limits_are_shown_to_the_operator(repo: Repo, fake_codex: FakeCodex) -> None:
+    made = grants.build(
+        items=[ITEM], sends=None, hours=None, terms_={"clone": "/x/.git"},
+        check_in_after=2, max_rounds=4,
+    )  # fmt: skip
+    assert "rounds      check in after 2, at most 4 per cycle" in made.describe()
+    listed = grant(repo, sends=None, hours=None, check_in_after=2, max_rounds=4)
+    assert (
+        f"{listed.id}  0/\u221e sends used  permanent  rounds 2/4"
+        in repo.cli("grant", "list").stdout
+    )
+
+
+def test_the_cli_checks_the_round_limits(repo: Repo, fake_codex: FakeCodex) -> None:
+    result = repo.cli(
+        "grant", "create", "--any-item", "--permanent", "--check-in-after", "4",
+        "--max-rounds", "3",
+    )  # fmt: skip
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "--check-in-after" in result.stderr
+    assert grants.active() == []
 
 
 # -- items and next -----------------------------------------------------------------------
@@ -428,7 +572,7 @@ def test_use_refuses_a_same_model_send_whatever_the_grant_says() -> None:
     grants.create(grants.build(items=[ITEM], sends=1, hours=1, terms_=terms), lambda _t, _w: True)
     how, why = grants.use(
         item=ITEM, action_id="a" * 20, send_terms=terms, verification="gates-passed",
-        same_model=True,
+        same_model=True, round_=1, confirmed_round=None,
     )  # fmt: skip
     assert how is None and "same-model" in why[0]
 

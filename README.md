@@ -39,7 +39,8 @@ read, and the limits: `docs/REVIEW.md`.
 
 To let an agent carry items through their rounds while you are away, approve several sends
 ahead of time with `llmcrossreview grant create` (terminal; `--permanent` for one that never
-expires), and see what to build next with `llmcrossreview items` and `next`. A Claude Code
+expires; `--check-in-after` and `--max-rounds` bound how many rounds it carries before you
+confirm more in chat), and see what to build next with `llmcrossreview items` and `next`. A Claude Code
 skill drives the loop and notifies your phone:
 `docs/AUTOMATION.md`.
 
