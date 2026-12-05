@@ -14,7 +14,7 @@ import sys
 
 import pytest
 
-PROBES = Path(__file__).resolve().parents[1] / "probes"
+PROBES = Path(__file__).resolve().parents[2] / "probes"
 
 
 def run_probe(name: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -33,7 +33,8 @@ def run_probe(name: str, *args: str) -> subprocess.CompletedProcess[str]:
 @pytest.mark.parametrize(
     "name",
     [
-        "codex_sandbox",
+        "codex_sandbox",  # the real profile builder and preflight, in a real sandbox
+        "codex_exec",  # the real `review run` command line, against a fake model
         "codex_instructions",
         "codex_builder_limits",
         "claude_confinement",
@@ -49,7 +50,8 @@ def test_host_fact_still_holds(name: str) -> None:
 @pytest.mark.parametrize(
     ("name", "expected_failure"),
     [
-        ("codex_sandbox", "FAIL  refused: ignored file beside tracked"),
+        ("codex_sandbox", "FAIL  refused: ignored file beside tracked (main worktree)"),
+        ("codex_exec", "FAIL  subagents are unavailable"),
         ("claude_confinement", "FAIL  outside read, absolute: attempted and refused"),
     ],
 )

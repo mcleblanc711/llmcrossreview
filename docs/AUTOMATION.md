@@ -1,0 +1,90 @@
+# Running the loop unattended
+
+```
+grant create   at your terminal   approve up to N paid reviews ahead of time, on fixed terms
+grant list     free               what is granted, used and when it expires
+grant revoke   free               take a grant back
+items          free               every item of the spec and where its review stands
+next           free               the first item that is not approved
+```
+
+## Standing grants
+
+Every paid send needs approval. At your terminal, `review run` asks you; an agent's shell has
+no terminal, so it stops with an action id. A **standing grant** approves several sends ahead
+of time, so an agent can carry an item through its rounds, and on to the next item, while you
+are away.
+
+```bash
+llmcrossreview grant create --item M03-orders --sends 3 --hours 12   # or --any-item
+llmcrossreview grant create --any-item --permanent                   # no expiry, no send cap
+```
+
+Run it in the repository, in your own terminal: it shows the terms and asks you to type
+`grant` at `/dev/tty`. The terms are what a send would use **now**:
+
+| Fixed by the grant | May differ between sends |
+|---|---|
+| the clone, builder, reviewer, contract and its digest | the commit and the diff base |
+| where the policy is read (`base`, `head`, `bootstrap`), the policy ref, and the exact config file bytes | the round and cycle |
+| the resolved model, effort and timeout, and the Codex version | the request |
+| `readable_ignored` and any global instruction files (with digests) | |
+
+A send that matches all of them, for a listed item, before expiry, uses one of the `--sends`.
+Anything else, including a changed `~/.codex/config.toml` model, a `--model` flag, or a branch
+that edits the config under `--policy-from head`, is not covered: the run stops and lists
+which term differs. A grant never covers a same-model review or a request whose gates were not
+run. Moving the policy ref (merging an earlier item into `main`) does not void a grant as long
+as the config file is unchanged.
+
+Order of approval: a one-time `llmcrossreview approve <id>` for exactly this send, then a
+standing grant, then the terminal prompt. The receipt records which, e.g.
+`standing grant g1a2b3c4d5e6 (send 2 of 3)`.
+
+Limits: at most 50 sends and 7 days per grant, unless it is **permanent**. A `--permanent`
+grant never expires, and without `--sends` it has no cap on sends (`--sends N`, at most 50,
+keeps a lifetime cap). Its terms bind exactly as above. So "permanent" means no clock, not "any
+terms": a Codex upgrade, a changed model in `~/.codex/config.toml`, or an edit to
+`.llmcrossreview.toml` stops the next send and names the term that differs. Then revoke it and
+create a new one. `grant list` shows it as `permanent`, with uses counted as `n/∞`, and each
+receipt reads `standing grant g… (send n of unlimited)`. Permanent grants are stored as record
+schema 2; schema-1 grants load as before. Grants live under
+`$XDG_STATE_HOME/llmcrossreview/grants`; each send claims a numbered use file with an exclusive
+create, so concurrent sends can't exceed the count. As with all approval here, this stops
+accidents by cooperating agents. It is not a security boundary.
+
+## Which item next
+
+`llmcrossreview items` lists the spec in order with each item's state: `not reviewed`,
+`review running`, `CHANGES REQUESTED in round N`, `INSUFFICIENT EVIDENCE in round N`, or
+`approved`. `llmcrossreview next` prints the first that is not approved (`--id-only` for just
+the id; `--skip-status Done`, repeatable, skips CSV rows by status).
+
+Briefs are ordered by file name, so name them to sort in build order: `M01-schema.md`,
+`M02-ingest.md`, … Backlog rows keep their CSV order. The state comes from this clone's review
+records, like `merge-check`.
+
+## The Claude Code skill
+
+`integrations/claude/skills/milestone-review/SKILL.md` tells Claude, as builder, how to run the
+loop: build, gates, author file, prepare, dry run, send under a grant, wait, reproduce and fix
+findings, next round, `merge-check`, next item. It stops and sends a push notification when it
+needs you: no grant covers a send, a reply was not accepted, round 3 still asks for changes, or
+an approved item needs landing. It never approves, grants, pushes or merges.
+
+Install it for your user (every repository) or one project:
+
+```bash
+ln -s "$PWD/integrations/claude/skills/milestone-review" ~/.claude/skills/milestone-review
+```
+
+## From a phone
+
+1. At your desk, in the project: `claude --remote-control <name>`. The session shows up in the
+   Claude app.
+2. In a terminal there: `llmcrossreview grant create --any-item --sends 6 --hours 12`, or once
+   and for good: `llmcrossreview grant create --any-item --permanent`.
+3. From the phone: "build the next milestone and send it for review". Claude follows the skill
+   and notifies you at each verdict or stop.
+4. A stop that needs your terminal (a send outside the grant) shows the exact command. Run it
+   over SSH from the phone, or create a wider grant when you are back.

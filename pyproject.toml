@@ -4,13 +4,19 @@ build-backend = "hatchling.build"
 
 [project]
 name = "llmcrossreview"
-version = "0.0.0"
+dynamic = ["version"]
 description = "Bounded, pinned cross-model code review between Claude and Codex"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = []
+
+[project.scripts]
+llmcrossreview = "llmcrossreview.cli:main"
+
+[tool.hatch.version]
+path = "src/llmcrossreview/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/llmcrossreview"]
