@@ -4,6 +4,8 @@ Observed behaviour that the design depends on. Re-run the probes after any CLI u
 result recorded for one version says nothing about another.
 
 Platform: Linux, Python 3.14.4, git 2.53.0. Claude Code **2.1.333**. Codex CLI **0.169.1**.
+
+**Re-run 2026-12-09 with Codex CLI 0.174.0** (Claude Code 2.1.340): `uv run pytest tests/host` 9/9 passed, including the three weakened-reviewer controls; `probes/codex_sandbox.py` 61/61 passed. 0.174.0 is added to `VERIFIED_VERSIONS`. The facts below were recorded on 0.169.1 and still hold on 0.174.0 as far as the probes check them.
 All checks below were free: no real model was called. `uv run pytest -v` reruns every probe;
 statements marked *manual* are one-off observations that no test repeats.
 

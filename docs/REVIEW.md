@@ -222,5 +222,5 @@ Labels such as `BOOTSTRAP` or `GLOBAL-INSTRUCTIONS` are printed but don't fail i
   prose about a previous round. The developer instruction asks the reviewer not to.
 - `merge-check` compares trees. Commits after approval that cancel each other out are not
   seen, and it does not check whether the target branch has moved.
-- Verified only on Linux with Codex 0.169.1. Other versions are refused until the host probes
+- Verified only on Linux with Codex 0.169.1 and 0.174.0. Other versions are refused until the host probes
   pass with them.

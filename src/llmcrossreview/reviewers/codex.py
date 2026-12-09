@@ -36,7 +36,7 @@ from ..records import records_root
 from .base import Command, Transcript
 
 NAME = "codex"
-VERIFIED_VERSIONS = ("0.169.1",)
+VERIFIED_VERSIONS = ("0.169.1", "0.174.0")
 PROFILE_NAME = "reviewer"
 DEFAULT_TIMEOUT_S = 1800
 
