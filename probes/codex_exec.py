@@ -52,6 +52,8 @@ OFFERED = {
     "functions.send_message_to_user_async": (),
     "functions.wait": (),
 }
+# Codex 0.177.3 stopped offering this one. A tool may be absent only if it is listed here.
+MAY_BE_ABSENT = frozenset({"functions.request_user_input"})
 # An older model gets a flat tool list. Its extras must be gone too.
 OTHER_MODEL = "gpt-5.1-codex"
 FORBIDDEN_TOOL = re.compile(r"agent|web_search|goal|view_image|image_gen|sleep", re.IGNORECASE)
@@ -356,7 +358,9 @@ def checks(setup: Setup) -> Iterator[tuple[str, bool, str]]:
         "",
     )
     offered = tools_offered(first)
-    yield f"{MODEL} is offered exactly the verified tools", offered == OFFERED, str(offered)
+    yield f"{MODEL} is offered exactly the verified tools", offered == {
+        name: tools for name, tools in OFFERED.items() if name in offered or name not in MAY_BE_ABSENT
+    }, str(offered)
 
     outputs = call_outputs(requests)
     yield (
