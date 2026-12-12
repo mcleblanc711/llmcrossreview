@@ -1,14 +1,13 @@
 # LLMcrossreview
 
-Bounded, pinned code review where one model builds and another reviews. Either `claude` or
-`codex` can take either role.
+Bounded, commit-pinned cross-model code review. The current automated workflow pairs
+a Claude builder with a Codex reviewer.
 
-**Status: phase 2 — the review loop works with a Codex reviewer.** `prepare` writes a complete,
-pinned review request for free; `review run` sends it to a confined Codex reviewer after your
-approval and decides whether the reply counts; `merge-check` says whether an accepted approval
-covers what you are about to merge. A Claude *reviewer* is not built yet (Claude can be the
-builder). `docs/HOST-FACTS.md` records what the two CLIs were observed to enforce; `probes/`
-reproduces it.
+**Status: phase 2.** `prepare` writes a pinned review request for free. After your approval,
+`review run` sends it to a confined Codex reviewer and validates the reply. `merge-check`
+checks whether an accepted approval covers what you are about to merge.
+`docs/HOST-FACTS.md` records what the two CLIs were observed to enforce. The scripts in
+`probes/` reproduce those checks.
 
 ## Install
 
@@ -17,6 +16,12 @@ uv tool install git+https://github.com/mcleblanc711/llmcrossreview   # or: uv sy
 ```
 
 Python 3.11+, Linux, git. The core has no dependencies outside the standard library.
+
+## Plan a change
+
+Turn a design discussion into milestones and branch-sized tasks with testable acceptance
+criteria. The template includes a builder handoff and instructions for exporting the agreed
+tasks as a CSV backlog or Markdown briefs. [Planning guide](docs/PLANNING.md)
 
 ## Use
 
