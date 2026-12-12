@@ -91,13 +91,22 @@ effort = "high"                       # else `model_reasoning_effort`, else the 
 timeout_s = 1800                      # default 1800
 readable_ignored = [".venv"]          # the only ignored or untracked paths it may read
 
+[reviewer.claude]                     # all optional
+model = "opus"                        # an alias or full id; else your /model default
+effort = "high"                       # else your Claude Code effort level, else the model's
+timeout_s = 1800                      # default 1800
+
 [merge]
 post_approval_paths = ["CHANGELOG.md", "docs/handoff/"]   # may change after an approval
 ```
 
 ## Reviewer and merge settings
 
-`readable_ignored` widens what the reviewer can read, so it comes from the policy ref and is
+`llmcrossreview roles set --builder codex --reviewer claude --model opus` edits `[roles]` and
+`[reviewer.<name>]` for you; `llmcrossreview roles` shows what is in effect and where each
+value comes from. See `docs/REVIEW.md`, "Choosing the reviewer".
+
+`readable_ignored` (Codex only: the Claude reviewer sees only tracked files) widens what the reviewer can read, so it comes from the policy ref and is
 shown when you approve a run. Each entry is a file or directory, matched against what git
 lists. An entry inside a directory git sees as wholly untracked is refused, as is anything
 that would expose the artifact directory. Built-in secret names stay denied inside it.

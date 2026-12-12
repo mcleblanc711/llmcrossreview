@@ -1,10 +1,10 @@
 # LLMcrossreview
 
-Bounded, commit-pinned cross-model code review. The current automated workflow pairs
-a Claude builder with a Codex reviewer.
+Bounded, commit-pinned cross-model code review. Either model builds and the other reviews:
+Claude builds and Codex reviews, or Codex builds and Claude reviews.
 
-**Status: phase 2.** `prepare` writes a pinned review request for free. After your approval,
-`review run` sends it to a confined Codex reviewer and validates the reply. `merge-check`
+**Status: phase 2b.** `prepare` writes a pinned review request for free. After your approval,
+`review run` sends it to a confined Codex or Claude reviewer and validates the reply. `merge-check`
 checks whether an accepted approval covers what you are about to merge.
 `docs/HOST-FACTS.md` records what the two CLIs were observed to enforce. The scripts in
 `probes/` reproduce those checks.
@@ -26,7 +26,7 @@ tasks as a CSV backlog or Markdown briefs. [Planning guide](docs/PLANNING.md)
 ## Use
 
 ```bash
-llmcrossreview init --preset python --spec csv     # writes .llmcrossreview.toml; commit it on main
+llmcrossreview init --preset python --spec csv --builder codex --reviewer claude   # commit it on main
 echo ".llmcrossreview/" >> .gitignore               # artifacts must not dirty the tree
 llmcrossreview trust show                           # what the gates will run
 llmcrossreview trust approve                        # in your own terminal; confirms at /dev/tty
@@ -41,6 +41,19 @@ llmcrossreview merge-check ITEM
 
 Run `review run` from your own terminal. How it decides what counts, what the reviewer can
 read, and the limits: `docs/REVIEW.md`.
+
+## Choose who reviews
+
+```bash
+llmcrossreview roles                                  # builder, reviewer, model, and where each comes from
+llmcrossreview roles show --check                     # and whether the reviewer is ready (free)
+llmcrossreview roles set --reviewer claude --model opus --builder codex
+```
+
+The reviewer's model is `--model`, else `[reviewer.<name>] model`, else your own default: the
+model you picked with `/model` in Claude Code, or `model` in `~/.codex/config.toml`. Every paid
+send shows the exact model at approval, and a Claude alias like `opus` is resolved to its full
+id first.
 
 To let an agent carry items through their rounds while you are away, approve several sends
 ahead of time with `llmcrossreview grant create` (terminal; `--permanent` for one that never
@@ -79,8 +92,8 @@ uv run pytest tests/unit -v     # real temporary git repos; no model, no claude/
 uv run pytest -v                # also tests/host: the host probes
 ```
 
-Unit tests use a fake `codex`, and a guard makes the real CLIs fail if a unit test reaches
-them.
+Unit tests use a fake `codex` and a fake `claude`, and a guard makes the real CLIs fail if a
+unit test reaches them.
 
 `tests/host` runs each probe against the installed CLIs and weakens a reviewer on purpose to
 show the confinement probes can fail. No real model is called. Those tests need Linux, git, the
@@ -97,6 +110,7 @@ may need an AppArmor profile that allows `userns`.
 | `probes/codex_instructions.py` | Do repository instructions reach a Codex reviewer? |
 | `probes/codex_builder_limits.py` | What can run inside a Codex builder sandbox? |
 | `probes/claude_confinement.py` | What is a Claude reviewer refused? |
+| `probes/claude_exec.py` | Does the Claude reviewer's own preflight pass, and does its command line deliver the request? |
 | `probes/claude_hook_ask.py` | Does a hook's `ask` override an allow rule? |
 
 ## Contributing

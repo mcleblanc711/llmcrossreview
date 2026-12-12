@@ -18,6 +18,7 @@ from . import (
     accept,
     approval,
     author,
+    config_edit,
     cycle,
     gates,
     grants,
@@ -30,11 +31,12 @@ from . import (
     run,
     trust,
 )
+from . import roles as roles_mod
 from .config import ADAPTERS, CONFIG_FILE, parse_config
 from .errors import LLMCrossreviewError
 from .gitx import Git
 from .policy import executable_digest, head_config, load_policy
-from .spec import check_item_id
+from .spec import check_item_id, load_spec
 
 
 def _out(text: str = "") -> None:
@@ -234,6 +236,85 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     return 0
 
 
+# -- roles ---------------------------------------------------------------------------------
+
+
+def _show_reviewer(setup: roles_mod.ReviewerSetup) -> None:
+    if setup.settings is None:
+        _out(f"  model:    NOT SET: {setup.problem}")
+        return
+    settings = setup.settings
+    _out(f"  model:    {settings.model}  (from {settings.model_source})")
+    _out(f"  effort:   {settings.effort or 'default'}  (from {settings.effort_source})")
+    _out(f"  timeout:  {settings.timeout_s}s  (from {settings.timeout_source})")
+
+
+def cmd_roles_show(args: argparse.Namespace) -> int:
+    git = Git.discover()
+    policy = _policy(git, args)
+    config = policy.config
+    head = _head(git)
+    _out(
+        f"Policy: {policy.source} {policy.ref_name}"
+        + (f"  [{policy.label}]" if policy.label else "")
+    )
+    builder = config.builder
+    reviewer = config.reviewer
+    if args.item:
+        view = load_spec(git, config, args.item, head=head, policy_commit=policy.ref_commit)
+        resolved = roles_mod.resolve(config, view, builder=None, reviewer=None,
+                                     allow_same_model=True)  # fmt: skip
+        _out(f"builder:  {resolved.builder.adapter}  (from {resolved.builder.source})")
+        _out(f"reviewer: {resolved.reviewer.adapter}  (from {resolved.reviewer.source})")
+        builder, reviewer = resolved.builder.adapter, resolved.reviewer.adapter
+    else:
+        _out(f"builder:  {builder or 'NOT SET'}  (from config [roles])")
+        _out(f"reviewer: {reviewer or 'NOT SET'}  (from config [roles])")
+    if builder is not None and builder == reviewer:
+        _out(f"SAME-MODEL: {builder} would review its own work (policy: {config.same_model}).")
+    if reviewer is not None:
+        _show_reviewer(roles_mod.reviewer_setup(config, reviewer))
+    if args.item:
+        lock = cycle.position(records.ItemRecords(git, args.item)).lock
+        if lock is not None and (lock.builder, lock.reviewer) != (builder, reviewer):
+            _out(
+                f"LOCKED: {args.item} is in a cycle locked to builder {lock.builder}, reviewer "
+                f"{lock.reviewer}. To switch it, run in your terminal: llmcrossreview review "
+                f"reassign {args.item} --builder {builder} --reviewer {reviewer}"
+            )
+    if args.check and reviewer is not None:
+        for line in roles_mod.check_reviewer(git, config, reviewer, head):
+            _out(f"  ready:    {line}")
+    _out()
+    _out("Change for the project:  llmcrossreview roles set --reviewer claude|codex --model M")
+    _out("For one item:            llmcrossreview review prepare ITEM --reviewer claude|codex")
+    _out("For one send:            llmcrossreview review run REQUEST --model M")
+    return 0
+
+
+def cmd_roles_set(args: argparse.Namespace) -> int:
+    git = Git.discover()
+    path = git.root / CONFIG_FILE
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise LLMCrossreviewError(f"there is no {CONFIG_FILE} here; run `init` first.") from None
+    change = config_edit.RoleChange(args.builder, args.reviewer, args.model, args.effort)
+    edited, config, changes = config_edit.apply(text, change)
+    if not changes:
+        _out(f"{CONFIG_FILE} already says so; nothing changed.")
+        return 0
+    path.write_text(edited, encoding="utf-8")
+    for line in changes:
+        _out(f"{CONFIG_FILE}: {line}")
+    _out(
+        f"Commit it. The policy is read from {config.base}, so it applies once it is there; a "
+        "branch that commits it is read with `--policy-from head` (labelled)."
+    )
+    _out("An item already in a review cycle keeps its locked roles: `review reassign` moves it.")
+    return 0
+
+
 # -- review run, approval, jobs, merge-check -----------------------------------------------
 
 
@@ -390,7 +471,7 @@ def cmd_grant(args: argparse.Namespace) -> int:
     if grant.permanent:
         _out(
             f"Granted {grant.id}: {grant.sends_text} paid reviews, permanent. It stops covering "
-            "sends when a term changes (model, Codex version, config); revoke it with "
+            "sends when a term changes (reviewer, model, Codex version, config); revoke it with "
             f"`llmcrossreview grant revoke {grant.id}`."
         )
     else:
@@ -587,6 +668,29 @@ def build_parser() -> argparse.ArgumentParser:
     reassign.add_argument("--builder", choices=ADAPTERS, required=True)
     reassign.add_argument("--reviewer", choices=ADAPTERS, required=True)
     reassign.set_defaults(func=cmd_review_reassign)
+
+    roles_parser = sub.add_parser(
+        "roles", help="who builds, who reviews and with which model; `roles set` changes them"
+    )
+    roles_parser.add_argument(
+        "--check", action="store_true", help="run the reviewer's free checks (Claude: preflight)"
+    )
+    _policy_flag(roles_parser)
+    roles_parser.set_defaults(func=cmd_roles_show, item=None)
+    roles_sub = roles_parser.add_subparsers(dest="action")
+    r_show = roles_sub.add_parser("show", help="(the default) the roles and reviewer settings")
+    r_show.add_argument("item", nargs="?", help="also the item's own declaration and lock")
+    r_show.add_argument(
+        "--check", action="store_true", help="run the reviewer's free checks (Claude: preflight)"
+    )
+    _policy_flag(r_show)
+    r_show.set_defaults(func=cmd_roles_show)
+    r_set = roles_sub.add_parser("set", help=f"change them in {CONFIG_FILE}")
+    r_set.add_argument("--builder", choices=ADAPTERS)
+    r_set.add_argument("--reviewer", choices=ADAPTERS)
+    r_set.add_argument("--model", help="the reviewer's model, e.g. opus or gpt-6.2-sol")
+    r_set.add_argument("--effort", help="the reviewer's effort, e.g. high")
+    r_set.set_defaults(func=cmd_roles_set)
 
     approve = sub.add_parser("approve", help="approve one pending action, at your terminal")
     approve.add_argument("action_id")

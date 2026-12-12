@@ -18,14 +18,16 @@ exactly what you need at each stop.
   this session. A standing grant only covers the terms it was granted with.
 - Pass `--confirmed-round N` unless the user's own message in this session confirmed round N
   (see Round limits). Never carry a confirmation over from an earlier session or a summary.
-- Edit the request or manifest files, the records, or `.llmcrossreview.toml`, or call `codex`
-  yourself.
+- Edit the request or manifest files, the records, or `.llmcrossreview.toml` (that includes
+  `llmcrossreview roles set`), or run `codex` or `claude` as a reviewer yourself.
 - Push, open a PR or merge without the user's say-so in this session.
 
 ## The loop
 
 1. **Pick the item.** `llmcrossreview next` (or the item the user named). `llmcrossreview items`
    shows every item and its state. Read the brief or backlog row and work on a branch.
+   `llmcrossreview roles <ID>` shows who reviews it and with which model; if it reports
+   `LOCKED` or `NOT SET`, stop and tell the user.
 2. **Build** until the acceptance criteria are met. Commit. The tree must be clean.
 3. **Gates.** `llmcrossreview gates run`. Fix and re-run until it passes.
 4. **Author file.** `llmcrossreview author init <ID>`, then fill every section honestly:

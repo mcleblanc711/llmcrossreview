@@ -28,15 +28,21 @@ Run it in the repository, in your own terminal: it shows the terms and asks you 
 |---|---|
 | the clone, builder, reviewer, contract and its digest | the commit and the diff base |
 | where the policy is read (`base`, `head`, `bootstrap`), the policy ref, and the exact config file bytes | the round and cycle |
-| the resolved model, effort and timeout, and the Codex version | the request |
+| the resolved model, effort and timeout, and the Codex version | the request; the Claude Code version (proved by the preflight on each send) |
 | `readable_ignored` and any global instruction files (with digests) | |
 
 A send that matches all of them, for a listed item, before expiry, uses one of the `--sends`.
-Anything else, including a changed `~/.codex/config.toml` model, a `--model` flag, or a branch
+Anything else, including a changed `~/.codex/config.toml` model or `/model` default in Claude
+Code, a `--model` flag, or a branch
 that edits the config under `--policy-from head`, is not covered: the run stops and lists
 which term differs. A grant never covers a same-model review or a request whose gates were not
 run. Moving the policy ref (merging an earlier item into `main`) does not void a grant as long
 as the config file is unchanged.
+
+For a **Claude** reviewer, `grant create` runs the free preflight to resolve the model alias,
+and the grant binds the resolved id: if `opus` comes to mean a newer model, the next send stops
+and says so. The Claude Code version is not bound, because Claude Code updates itself often and
+every send proves the installed version with its own preflight; the receipt records it.
 
 Order of approval: a one-time `llmcrossreview approve <id>` for exactly this send, then a
 standing grant, then the terminal prompt. The receipt records which, e.g.

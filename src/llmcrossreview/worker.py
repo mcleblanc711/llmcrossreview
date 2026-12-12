@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -21,7 +22,7 @@ from .errors import LLMCrossreviewError
 from .gitx import Git
 from .procs import kill_group
 from .records import ItemRecords, dump_json, load_json, now, write_new
-from .reviewers import codex
+from .reviewers import claude, codex
 
 REVIEWS_DIR = "reviews"
 
@@ -88,34 +89,62 @@ def run(directory: Path) -> str:
 
     if _sha256(request) != job["request_sha256"]:
         raise LLMCrossreviewError("the attempt's copy of the request does not match its pin.")
-    with (
-        (directory / "events.jsonl").open("xb") as events,
-        (directory / "stderr.log").open("xb") as errors,
-    ):
-        process = subprocess.Popen(
-            job["argv"],
-            cwd=git.root,
-            stdin=subprocess.PIPE,
-            stdout=events,
-            stderr=errors,
-            start_new_session=True,
+    reviewer = job.get("reviewer", codex.NAME)
+    snapshot: claude.Snapshot | None = None
+    if reviewer == claude.NAME:
+        # The reviewed commit itself, from the object store: not the working tree.
+        snapshot = claude.new_snapshot(
+            git, job["head"], job["artifacts_dir"], "llmcrossreview-snapshot-"
         )
-        try:
-            # The exit status comes from the process itself, never through a pipe.
-            process.communicate(input=request, timeout=job["timeout_s"])
-            delivered = _sha256(request)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            kill_group(process)
-        returncode = process.wait()
+        write_new(
+            directory / "snapshot.json",
+            dump_json(
+                {"commit": job["head"], "files": snapshot.files, "skipped": list(snapshot.skipped)}
+            ),  # fmt: skip
+        )
+    try:
+        with (
+            (directory / "events.jsonl").open("xb") as events,
+            (directory / "stderr.log").open("xb") as errors,
+        ):
+            process = subprocess.Popen(
+                job["argv"],
+                cwd=snapshot.root if snapshot else git.root,
+                env=claude.reviewer_env(os.environ) if snapshot else None,
+                stdin=subprocess.PIPE,
+                stdout=events,
+                stderr=errors,
+                start_new_session=True,
+            )
+            try:
+                # The exit status comes from the process itself, never through a pipe.
+                process.communicate(input=request, timeout=job["timeout_s"])
+                delivered = _sha256(request)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                kill_group(process)
+            returncode = process.wait()
+    finally:
+        if snapshot is not None:
+            shutil.rmtree(snapshot.root, ignore_errors=True)
 
+    stderr = (directory / "stderr.log").read_bytes().decode("utf-8", "replace")
+    event_bytes = (directory / "events.jsonl").read_bytes()
+    if snapshot is not None:
+        transcript = claude.parse_events(
+            event_bytes, stderr, snapshot=str(snapshot.root), model=job["model"]
+        )
+        inspection = claude.inspection_problem(transcript)
+        # The CLI reports its reply in the events; keep it where Codex writes its own.
+        write_new(candidate, (transcript.final_reply or "").encode("utf-8"))
+    else:
+        transcript = codex.parse_events(event_bytes, stderr)
+        inspection = codex.inspection_problem(transcript, head=job["head"])
     try:
         reply_bytes = candidate.read_bytes()
     except FileNotFoundError:
         reply_bytes = b""
     reply = reply_bytes.decode("utf-8", "replace")
-    stderr = (directory / "stderr.log").read_bytes().decode("utf-8", "replace")
-    transcript = codex.parse_events((directory / "events.jsonl").read_bytes(), stderr)
     result = accept.evaluate(
         transcript,
         reply=reply,
@@ -127,6 +156,8 @@ def run(directory: Path) -> str:
         request_bytes=len(request),
         request_sha256=job["request_sha256"],
         delivered_sha256=delivered,
+        inspection=inspection,
+        reviewer=reviewer,
     )
     receipt = {
         **job["receipt"],

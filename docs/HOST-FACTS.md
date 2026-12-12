@@ -114,6 +114,42 @@ Facts for the acceptance check:
 Not shown: behaviour with a real login (OAuth, managed settings), a real model's event
 stream, or very large requests. One real run is still needed before relying on this adapter.
 
+## Claude as reviewer: the adapter (2026-12-12, Claude Code 2.1.346)
+
+`python3 probes/claude_exec.py` — 6/6, and `probes/claude_confinement.py` — 29/29. The
+adapter's preflight (`llmcrossreview.reviewers.claude.preflight`) runs the same kind of check
+before every send.
+
+| Check | Result |
+|---|---|
+| A 331 KB prompt on stdin, with CRLF, NUL and non-ASCII | one user text block, **byte for byte** |
+| `--model opus` | `claude-opus-5-5` in the init event and in the API request |
+| `--effort high` | `output_config.effort = "high"` in the API request |
+| `--append-system-prompt` | in the system prompt |
+| Repository `CLAUDE.md` in the working directory | not in the model input |
+
+**Which flag does the work.** With `--restricted` present, removing `--safe-mode`,
+`--setting-sources ""` and `--strict-mcp-config` changed nothing observable: a planted user
+`CLAUDE.md`, user hooks, allow rules, an extra directory and a user MCP server (in
+`.claude.json`) all stayed out. With all four removed, the `CLAUDE.md` reached the model, the
+hooks ran (`system/hook_response` events) and the MCP server appeared in the init event
+(`source: user`). So the planted canaries can fail, and the three flags are kept as a second
+layer that the preflight can't tell apart from the first.
+
+**Weakenings the preflight caught:** `--add-dir /tmp` (outside reads succeed), no `--tools`
+(18 tools offered, including Task, Edit, Write and WebSearch), no `--restricted` (outside
+reads succeed), no `--append-system-prompt`, and `bypassPermissions` (refused by the CLI in
+restricted mode, so the preflight's scripted reply never came back).
+
+Events seen: `system` (`ui_invalidate`, `init`, `permission_denied`), `assistant`, `user`,
+`result`. The init event also lists agent types (`claude`, `Explore`, …) and built-in plugins,
+but its tool list is only Glob, Grep and Read, and calls to Agent or Task get "No such tool
+available". The `result` event carries the reply text, the summed usage including cache
+tokens, and the model's context window (1,000,000 for `claude-opus-5-5`).
+
+The launcher `~/.local/bin/claude` is a link to a versioned binary, and updates repoint it, so
+the adapter runs the resolved binary that its preflight ran.
+
 ## Terminal approval
 
 | From | Open `/dev/tty` | Allocate its own pty |
@@ -162,4 +198,6 @@ that launched it had returned.
 
 - MCP approval and tool-timeout behaviour, and job survival across an MCP host restart
   (needs the server; phase 3).
-- One real Claude reviewer run with a logged-in CLI (paid; phase 2b).
+- One real Claude reviewer run with a logged-in CLI (paid; phase 2b): whether a real login adds
+  MCP servers (claude.ai connectors) or event types the fake model never produced. Acceptance
+  rejects either, so the risk is a wasted run, not a silent pass.

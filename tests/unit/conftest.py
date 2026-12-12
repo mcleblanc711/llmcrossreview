@@ -23,6 +23,7 @@ from llmcrossreview.records import APPROVE, ItemRecords, now
 from llmcrossreview.request import PrepareOptions, PrepareResult, prepare
 
 FAKE_CODEX = Path(__file__).resolve().parents[1] / "fakes" / "codex.py"
+FAKE_CLAUDE = Path(__file__).resolve().parents[1] / "fakes" / "claude.py"
 MODEL = "test-model"
 
 BACKLOG = (
@@ -293,6 +294,36 @@ def fake_codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Fake
     FakeCodex.current = None
 
 
+class FakeClaude:
+    """The fake `claude` on PATH. Its scenario and log sit beside it (see tests/fakes/claude.py)."""
+
+    def __init__(self, directory: Path) -> None:
+        self.bin = directory / "bin"
+        self.scenario = directory / "scenario.json"
+        self.log = directory / "calls.jsonl"
+        _install(self.bin, "claude", FAKE_CLAUDE.read_text(encoding="utf-8"))
+
+    def set(self, **scenario: object) -> None:
+        self.scenario.write_text(json.dumps(scenario), encoding="utf-8")
+
+    def calls(self, kind: str | None = None) -> list[dict[str, object]]:
+        if not self.log.exists():
+            return []
+        entries = [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [e for e in entries if kind is None or e["call"] == kind]
+
+
+@pytest.fixture
+def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeClaude]:
+    fake = FakeClaude(tmp_path / "fake-claude")
+    monkeypatch.setenv("PATH", f"{fake.bin}{os.pathsep}{os.environ['PATH']}")
+    # A /model default, as Claude Code saves it.
+    settings = Path(os.environ["HOME"]) / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps({"model": "opus", "effortLevel": "high"}), encoding="utf-8")
+    yield fake
+
+
 @pytest.fixture(autouse=True)
 def isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / "home"
@@ -317,6 +348,7 @@ def isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         monkeypatch.setenv(f"GIT_{key}_EMAIL", "test@example.invalid")
     monkeypatch.delenv("GIT_DIR", raising=False)
     monkeypatch.delenv("GIT_WORK_TREE", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
 
 
 def make_repo(root: Path, config: str | bool | None = None) -> Repo:

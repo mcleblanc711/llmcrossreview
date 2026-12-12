@@ -11,6 +11,8 @@ from dataclasses import dataclass
 
 from .config import ADAPTERS, Config
 from .errors import LLMCrossreviewError
+from .gitx import Git
+from .reviewers.base import Settings
 from .spec import SpecView
 
 DISPLAY_NAMES = {"claude": "Claude", "codex": "Codex"}
@@ -96,3 +98,44 @@ def resolve(
                 "labelled same-model review, but only with --allow-same-model."
             )
     return roles
+
+
+# -- the reviewer's settings, for `roles` -------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ReviewerSetup:
+    adapter: str
+    settings: Settings | None
+    problem: str | None  # why a send could not be made with these settings now
+
+
+def reviewer_setup(config: Config, adapter: str) -> ReviewerSetup:
+    """What a send to this reviewer would use, and where each value comes from. Runs nothing."""
+    from .reviewers import claude, codex
+
+    try:
+        if adapter == codex.NAME:
+            settings = codex.resolve_settings(config.codex, codex.codex_home())
+        else:
+            settings = claude.resolve_settings(config.claude, claude.config_dir())
+    except LLMCrossreviewError as exc:
+        return ReviewerSetup(adapter, None, str(exc))
+    return ReviewerSetup(adapter, settings, None)
+
+
+def check_reviewer(git: Git, config: Config, adapter: str, head: str) -> tuple[str, ...]:
+    """The reviewer's free checks, without a request: what `review run` would verify first."""
+    from .reviewers import claude, codex
+
+    if adapter == codex.NAME:
+        codex.require_no_project_config(git.root)
+        version = codex.require_verified_version()
+        return (f"codex {version} is a verified version",)
+    settings = claude.resolve_settings(config.claude, claude.config_dir())
+    found = claude.preflight(git, settings, head=head, artifacts_dir=config.artifacts_dir)
+    model = found.settings.model
+    resolved = f"{settings.model!r} resolves to {model}" if model != settings.model else model
+    effort = f", effort {settings.effort}" if settings.effort else ""
+    # The preflight's last line names the model too; say it once, with the alias.
+    return (*found.checks[:-1], f"model {resolved}{effort}")

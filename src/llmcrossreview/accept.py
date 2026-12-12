@@ -9,10 +9,11 @@ changed while it ran.
 
 Delivery: the request goes to the reviewer as its prompt, byte for byte, so there is no file
 read to check. That the CLI puts all of it into the model's input is a host fact
-(``probes/codex_exec.py``). Per run, the digest of the bytes written to the reviewer must
-match the manifest, the end marker must come back, and the reported input tokens must be at
-least ``MIN_TOKENS_PER_BYTE`` of the request. That last one is a weak backstop: the count is
-summed over every model call, so a long run can pass it even if the prompt had been cut.
+(``probes/codex_exec.py``; for Claude, also every preflight). Per run, the digest of the bytes
+written to the reviewer must match the manifest, the end marker must come back, and the
+reported input tokens must be at least ``MIN_TOKENS_PER_BYTE`` of the request. That last one
+is a weak backstop: the count is summed over every model call, so a long run can pass it even
+if the prompt had been cut.
 """
 
 from __future__ import annotations
@@ -104,8 +105,14 @@ def evaluate(
     request_bytes: int,
     request_sha256: str,
     delivered_sha256: str | None,
+    inspection: str | None,
+    reviewer: str = "the reviewer",
 ) -> Evaluation:
-    """Classify one finished run."""
+    """Classify one finished run.
+
+    ``inspection`` is the adapter's reason for doubting the reviewer looked at this revision
+    (``None`` when its transcript shows it did): what counts as evidence depends on its tools.
+    """
 
     def done(outcome: str, *reasons: str) -> Evaluation:
         return Evaluation(outcome, None, tuple(reasons))
@@ -121,7 +128,7 @@ def evaluate(
         )
     if returncode != 0:
         detail = transcript.errors[-1][:300] if transcript.errors else "no error event"
-        return done(FAILED, f"codex exited {returncode} ({detail})")
+        return done(FAILED, f"{reviewer} exited {returncode} ({detail})")
     if stale:
         return done(STALE, *stale)
     if not (reply or "").strip():
@@ -145,11 +152,9 @@ def evaluate(
         reasons.append(f"expected one completed turn, saw {transcript.turns_completed}")
     if transcript.infra_failure:
         reasons.append(transcript.infra_failure)
-    if not any(c.succeeded and head in c.output for c in transcript.commands):
-        reasons.append(
-            "no successful command showed the request HEAD, so nothing shows the reviewer "
-            "inspected this revision from its sandbox"
-        )
+    reasons.extend(transcript.problems)
+    if inspection is not None:
+        reasons.append(inspection)
     if not transcript.messages or transcript.messages[-1] != reply:
         reasons.append("the saved reply is not the reviewer's last message")
     if delivered_sha256 != request_sha256:

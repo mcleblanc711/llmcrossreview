@@ -128,6 +128,16 @@ class CodexReviewer:
 
 
 @dataclass(frozen=True)
+class ClaudeReviewer:
+    """``[reviewer.claude]``. The Claude reviewer reads only a snapshot of the tracked files,
+    so there is nothing like ``readable_ignored`` to widen."""
+
+    model: str | None = None
+    effort: str | None = None
+    timeout_s: int | None = None
+
+
+@dataclass(frozen=True)
 class Config:
     requires: str
     contract: str
@@ -145,6 +155,7 @@ class Config:
     gates_none: bool = False
     watch_paths: tuple[str, ...] = ()
     codex: CodexReviewer = CodexReviewer()
+    claude: ClaudeReviewer = ClaudeReviewer()
     post_approval_paths: tuple[str, ...] = ()
     raw: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
@@ -345,6 +356,7 @@ def parse_config(text: bytes | str, *, source: str = CONFIG_FILE) -> Config:
 
     reviewer_tables = top.table("reviewer")
     codex = _codex_reviewer(reviewer_tables.table("codex"))
+    claude = _claude_reviewer(reviewer_tables.table("claude"))
     reviewer_tables.finish()
 
     merge = top.table("merge")
@@ -371,6 +383,7 @@ def parse_config(text: bytes | str, *, source: str = CONFIG_FILE) -> Config:
         gates_none=gates_none,
         watch_paths=watch_paths,
         codex=codex,
+        claude=claude,
         post_approval_paths=post_approval,
         raw=data,
     )
@@ -378,16 +391,27 @@ def parse_config(text: bytes | str, *, source: str = CONFIG_FILE) -> Config:
     return config
 
 
-def _codex_reviewer(table: _Table) -> CodexReviewer:
+def _model_settings(table: _Table, name: str) -> tuple[str | None, str | None, int | None]:
     model = table.get("model", str)
     if model is not None and not SAFE_MODEL.fullmatch(model):
-        raise LLMCrossreviewError(f"config: reviewer.codex.model is not a model name: {model!r}")
+        raise LLMCrossreviewError(f"config: reviewer.{name}.model is not a model name: {model!r}")
     effort = table.get("effort", str)
     if effort is not None and not SAFE_EFFORT.fullmatch(effort):
-        raise LLMCrossreviewError(f"config: reviewer.codex.effort is not an effort: {effort!r}")
+        raise LLMCrossreviewError(f"config: reviewer.{name}.effort is not an effort: {effort!r}")
     timeout_s = table.get("timeout_s", int)
     if timeout_s is not None and timeout_s < 1:
-        raise LLMCrossreviewError("config: reviewer.codex.timeout_s must be positive.")
+        raise LLMCrossreviewError(f"config: reviewer.{name}.timeout_s must be positive.")
+    return model, effort, timeout_s
+
+
+def _claude_reviewer(table: _Table) -> ClaudeReviewer:
+    model, effort, timeout_s = _model_settings(table, "claude")
+    table.finish()
+    return ClaudeReviewer(model, effort, timeout_s)
+
+
+def _codex_reviewer(table: _Table) -> CodexReviewer:
+    model, effort, timeout_s = _model_settings(table, "codex")
     readable = []
     for item in table.str_list("readable_ignored"):
         path = _relative_path(item, "reviewer.codex.readable_ignored")
