@@ -59,7 +59,7 @@ DEVELOPER_INSTRUCTIONS = (
     "`Verdict:`."
 )
 
-KNOWN_TYPES = frozenset({"system", "assistant", "user", "result"})
+KNOWN_TYPES = frozenset({"system", "assistant", "user", "result", "rate_limit_event"})
 # Seen in the CLI's own stream: the session record, a display refresh, a refused tool call.
 KNOWN_SYSTEM = frozenset({"init", "ui_invalidate", "permission_denied"})
 IGNORED_BLOCKS = frozenset({"thinking", "redacted_thinking"})
@@ -377,11 +377,26 @@ def parse_events(
             if subtype == "init":
                 inits += 1
                 problems.extend(_init_problems(event, snapshot=snapshot, model=model))
+            elif subtype == "thinking_tokens":
+                # Progress estimates, never evidence that the request reached the model.
+                counts = ("estimated_tokens", "estimated_tokens_delta")
+                if any(type(event.get(key)) is not int for key in counts):
+                    problems.append("system/thinking_tokens needs integer estimates and deltas")
             elif subtype == "compact_boundary":
                 problems.append("the conversation was compacted, so the request may have left "
                                 "the model's context")  # fmt: skip
             elif subtype not in KNOWN_SYSTEM:
                 unknown.append(f"system/{subtype}")
+        elif kind == "rate_limit_event":
+            # overageStatus describes extra usage, which can be refused while this call is fine.
+            info = event.get("rate_limit_info")
+            status = info.get("status") if isinstance(info, dict) else None
+            if not isinstance(status, str):
+                problems.append("missing or invalid rate_limit_info.status")
+            elif status == "rejected":
+                problems.append("Claude's rate limit rejected the request")
+            elif status not in ("allowed", "allowed_warning"):
+                problems.append(f"unknown rate limit status: {status!r}")
         elif kind == "assistant":
             message = event.get("message") if isinstance(event.get("message"), dict) else {}
             if message.get("stop_reason") == "refusal":

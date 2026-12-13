@@ -198,6 +198,9 @@ INIT = {"type": "system", "subtype": "init", "cwd": "/snap", "tools": ["Glob", "
         "mcp_servers": [], "model": RESOLVED}  # fmt: skip
 READ = tool_use("t1", "Read", file_path="/snap/a.py")
 READ_OK = tool_result("t1", "code")
+THINKING = {"type": "system", "subtype": "thinking_tokens",
+            "estimated_tokens": 1, "estimated_tokens_delta": 1}  # fmt: skip
+ALLOWED = {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"}}
 REPLY = {"type": "assistant", "message": {"id": "m2", "content": [
     {"type": "thinking", "thinking": "..."}, {"type": "text", "text": "Reviewed"},
     {"type": "text", "text": " commit"}]}}  # fmt: skip
@@ -220,6 +223,21 @@ def test_a_clean_stream_is_read_whole() -> None:
     assert claude.inspection_problem(transcript) is None
 
 
+@pytest.mark.parametrize("status", ["allowed", "allowed_warning"])
+def test_progress_and_rate_limit_notices_leave_the_transcript_unchanged(status: str) -> None:
+    notice = {"type": "rate_limit_event",
+              "rate_limit_info": {"status": status, "overageStatus": "rejected"}}  # fmt: skip
+    clean = parsed(INIT, READ, READ_OK, REPLY, RESULT)
+    assert parsed(INIT, ALLOWED, THINKING, READ, READ_OK, THINKING, notice, REPLY, RESULT) == clean
+
+
+@pytest.mark.parametrize("field", ["estimated_tokens", "estimated_tokens_delta"])
+@pytest.mark.parametrize("value", [None, True, "1", 1.5])
+def test_thinking_progress_requires_integer_counts(field: str, value: object) -> None:
+    event = {**THINKING, field: value}
+    assert "thinking_tokens" in str(parsed(INIT, event, READ, READ_OK, REPLY, RESULT).problems)
+
+
 @pytest.mark.parametrize(
     ("change", "field", "text"),
     [
@@ -230,6 +248,8 @@ def test_a_clean_stream_is_read_whole() -> None:
         ({"type": "system", "subtype": "compact_boundary"}, "problems", "compacted"),
         ({"type": "system", "subtype": "hook_started"}, "unknown_events", "system/hook_started"),
         ({"type": "stream_event"}, "unknown_events", "stream_event"),
+        ({**ALLOWED, "parent_tool_use_id": "t9"}, "disallowed_items", "a subagent"),
+        ({**THINKING, "parent_tool_use_id": "t9"}, "disallowed_items", "a subagent"),
         ({"type": "assistant", "parent_tool_use_id": "t9", "message": {"content": []}},
          "disallowed_items", "a subagent"),
         ({"type": "assistant", "message": {"content": [
@@ -337,6 +357,7 @@ def test_a_claude_review_is_accepted_and_counts(
     assert 'labelled "not executed"' in text and "static trace (not executed)" in text
     monkeypatch.setenv("CLAUDECODE", "1")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "secret")
+    fake_claude.set(extra_events=[ALLOWED, THINKING, THINKING, ALLOWED])
     status = repo.send(prepared.request_path)
     assert (status.state, status.verdict) == (accept.ACCEPTED, "APPROVE"), status.reasons
     [entry] = ledger(repo)
@@ -370,6 +391,19 @@ def test_a_claude_review_is_accepted_and_counts(
         ({"extra_tools": ["Bash"]}, accept.REJECTED, "offered tools"),
         ({"mcp_servers": [{"name": "gmail"}]}, accept.REJECTED, "MCP servers"),
         ({"init_model": "claude-sonnet-5-5"}, accept.REJECTED, "not the approved"),
+        ({"extra_events": [{"type": "stream_event"}]}, accept.REJECTED, "unknown event"),
+        ({"extra_events": [{"type": "system", "subtype": "hook_started"}]},
+         accept.REJECTED, "system/hook_started"),
+        ({"extra_events": [{"type": "rate_limit_event"}]}, accept.REJECTED, "rate_limit_info"),
+        ({"extra_events": [{**ALLOWED, "rate_limit_info": []}]},
+         accept.REJECTED, "rate_limit_info"),
+        ({"extra_events": [{**ALLOWED, "rate_limit_info": {}}]}, accept.REJECTED, "status"),
+        ({"extra_events": [{**ALLOWED, "rate_limit_info": {"status": []}}]},
+         accept.REJECTED, "status"),
+        ({"extra_events": [{**ALLOWED, "rate_limit_info": {"status": "unknown"}}]},
+         accept.REJECTED, "unknown rate limit status"),
+        ({"extra_events": [{**ALLOWED, "rate_limit_info": {"status": "rejected"}}, ALLOWED]},
+         accept.REJECTED, "rate limit rejected"),
         ({"extra_events": [{"type": "system", "subtype": "compact_boundary"}]},
          accept.REJECTED, "compacted"),
         ({"extra_events": [{"type": "assistant", "message": {"content": [
@@ -377,7 +411,8 @@ def test_a_claude_review_is_accepted_and_counts(
          accept.REJECTED, "WebFetch"),
         ({"raw_lines": ["not json"]}, accept.REJECTED, "are not events"),
         ({"message": "something else"}, accept.REJECTED, "last message"),
-        ({"input_tokens": 10}, accept.REJECTED, "input tokens"),
+        ({"input_tokens": 10, "extra_events": [{**THINKING, "estimated_tokens": 100000}]},
+         accept.REJECTED, "input tokens"),
         ({"result": False}, accept.FAILED, "no reply"),
         ({"reply": "Verdict: APPROVE\n"}, accept.REJECTED, "line 1"),
         ({"fail": "boom"}, accept.FAILED, "claude exited 1"),

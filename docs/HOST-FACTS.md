@@ -142,11 +142,28 @@ layer that the preflight can't tell apart from the first.
 reads succeed), no `--append-system-prompt`, and `bypassPermissions` (refused by the CLI in
 restricted mode, so the preflight's scripted reply never came back).
 
-Events seen: `system` (`ui_invalidate`, `init`, `permission_denied`), `assistant`, `user`,
-`result`. The init event also lists agent types (`claude`, `Explore`, …) and built-in plugins,
+The scripted model produced `system` (`ui_invalidate`, `init`, `permission_denied`), `assistant`,
+`user` and `result` events. The init event lists agent types (`claude`, `Explore`, …) and plugins,
 but its tool list is only Glob, Grep and Read, and calls to Agent or Task get "No such tool
 available". The `result` event carries the reply text, the summed usage including cache
 tokens, and the model's context window (1,000,000 for `claude-opus-5-5`).
+
+**Logged-in review, 2026-12-13 UTC, Claude Code 2.1.346.** The session offered the same three
+tools and no MCP servers. A paid run emitted two additional event types before a successful
+result. The original parser rejected the run on those events alone. Minimal examples with
+synthetic counts follow.
+
+```jsonl
+{"type":"system","subtype":"thinking_tokens","estimated_tokens":1,"estimated_tokens_delta":1}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}
+```
+
+The 55 [thinking updates](https://code.claude.com/docs/en/agent-sdk/typescript#sdkthinkingtokensmessage)
+reported progress. Only result usage counts toward prompt delivery. All four rate-limit
+events had `status: allowed` and `overageStatus: rejected`. The latter describes extra usage.
+The parser also recognizes the [documented warning](https://code.claude.com/docs/en/agent-sdk/python#ratelimitinfo)
+`allowed_warning`, which this run did not emit. A rejected, missing or unrecognized primary
+status blocks acceptance.
 
 The launcher `~/.local/bin/claude` is a link to a versioned binary, and updates repoint it, so
 the adapter runs the resolved binary that its preflight ran.
@@ -221,6 +238,3 @@ that launched it had returned.
 
 - MCP approval and tool-timeout behaviour, and job survival across an MCP host restart
   (needs the server; phase 3).
-- One real Claude reviewer run with a logged-in CLI (paid; phase 2b): whether a real login adds
-  MCP servers (claude.ai connectors) or event types the fake model never produced. Acceptance
-  rejects either, so the risk is a wasted run, not a silent pass.
