@@ -127,12 +127,18 @@ class FileLock:
 
 
 def is_locked(path: Path) -> bool:
-    if not path.exists():
+    """Whether a lock is held, looking only: a Codex builder's sandbox can read the records but
+    not write them, and a shared ``flock`` on a read-only descriptor needs no write access."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    except FileNotFoundError:
         return False
-    lock = FileLock.try_acquire(path)
-    if lock is None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
         return True
-    lock.close()
+    finally:
+        os.close(fd)
     return False
 
 

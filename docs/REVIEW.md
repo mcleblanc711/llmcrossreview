@@ -6,7 +6,33 @@ review run       PAID   checks, asks for approval, sends it to the reviewer once
 merge-check      free   does an accepted APPROVE cover what you are about to merge?
 ```
 
-Only a **Codex** reviewer can be run so far. The Claude adapter is a later phase.
+Either model can review: **Codex** or **Claude**. Each is confined in its own way (below); an
+accepted review counts the same whichever wrote it.
+
+## Choosing the reviewer
+
+```bash
+llmcrossreview roles                         # who builds, who reviews, which model, and from where
+llmcrossreview roles show --check            # also the reviewer's free checks (Claude: its preflight)
+llmcrossreview roles show ITEM               # the item's own declaration, and its cycle lock
+llmcrossreview roles set --builder codex --reviewer claude --model opus
+```
+
+`roles set` changes `[roles]` and `[reviewer.<name>]` in `.llmcrossreview.toml` and nothing
+else; it re-reads the file and refuses an edit it can't make exactly. The policy is read from
+`project.base`, so commit the change there. For one item, declare its roles in the brief or
+CSV row, or pass `--reviewer` to `review prepare`; for one send, pass `--model` to
+`review run`. An item whose cycle is already locked to other roles needs `review reassign`,
+and `roles show ITEM` says so.
+
+The reviewer's **model** is the `--model` flag, else `[reviewer.<name>] model`, else your own
+default for that CLI: `model` in `~/.codex/config.toml`, or the model you picked with `/model`
+in Claude Code (saved in `~/.claude/settings.json`). Effort likewise (`--effort`,
+`[reviewer.<name>] effort`, then `model_reasoning_effort` or Claude Code's effort level). A
+run with no model is refused: a paid call names its model. A Claude alias such as `opus` is
+resolved to the full id (`claude-opus-5-5`) by the free preflight, and that id is what you
+approve, what a grant binds, and what the run must use. Nothing else is read from either
+CLI's configuration.
 
 ## Run
 
@@ -26,26 +52,23 @@ Markdown and never regenerates it. Before asking for approval, all of this is ch
 - the contract and policy, reread at the pinned commits, have the pinned digests;
 - the cycle, round and previous review match the accepted reviews, and the roles and
   contract match the cycle lock;
-- the request is valid UTF-8 and at most 1,048,576 characters (Codex refuses more, and
-  nothing is ever converted or truncated);
-- the Codex CLI is a verified version, there is no project `.codex/config.toml`, and there is
-  no global `AGENTS.md` (see below);
-- the **sandbox preflight** passes (see below).
+- the request is valid UTF-8 (nothing is ever converted or truncated);
+- **Codex:** the request is at most 1,048,576 characters (Codex refuses more), the CLI is a
+  verified version, there is no project `.codex/config.toml` and no global `AGENTS.md`, and
+  the **sandbox preflight** passes (see below);
+- **Claude:** the **Claude preflight** passes and the request fits the model's context (see
+  below).
 
 `--dry-run` stops here and prints what approval would cover. After approval, **everything is
-checked again**, with a fresh sandbox profile. If anything approval covers has changed,
+checked again**, with a fresh sandbox profile or preflight. If anything approval covers has changed,
 nothing is sent.
 
 | Flag | Effect |
 |---|---|
 | `--dry-run` | every free check; nothing is sent |
 | `--detach` | return as soon as the review is sent |
-| `--model`, `--effort`, `--timeout` | override `[reviewer.codex]` and your Codex config |
-| `--allow-global-instructions` | send although `$CODEX_HOME/AGENTS.md` reaches the reviewer; labelled |
-
-The model and effort come from the flag, else `[reviewer.codex]` in the policy, else `model`
-and `model_reasoning_effort` in your Codex config. A run with no model is refused. Nothing
-else is read from your Codex config.
+| `--model`, `--effort`, `--timeout` | override `[reviewer.<name>]` and your CLI default |
+| `--allow-global-instructions` | Codex: send although `$CODEX_HOME/AGENTS.md` reaches the reviewer; labelled |
 
 Exit status: 0 for an accepted review **whatever its verdict**, 1 if it was not accepted, 2
 if it was refused before sending. To ask whether the change may merge, use `merge-check`.
@@ -70,7 +93,7 @@ instructions and the labels. The text you are shown is made from those same inpu
 This stops accidents by cooperating agents. It is not a security boundary: a process that
 allocates its own terminal, or writes your state directory, can get past it.
 
-## What the reviewer gets
+## What a Codex reviewer gets
 
 The request is the reviewer's prompt, **byte for byte**, on standard input. A short, fixed
 developer instruction is added (confined and read-only; first run `git rev-parse HEAD`; use
@@ -111,6 +134,46 @@ are both in the approval text.
 records, outside the repository), writes, and a local network connection must all be refused,
 while `git rev-parse HEAD` and a tracked read must work. Otherwise nothing is sent.
 
+## What a Claude reviewer gets
+
+The same request, byte for byte, on standard input, and a short fixed instruction (confined
+and read-only; a snapshot with no history; use only Read, Grep and Glob; write `Verdict:` only
+on line 2), recorded in the receipt.
+
+It runs `claude -p` in a **snapshot**: a new private directory holding the files tracked at
+the reviewed commit. The files come from git's object store, so the working tree and
+`.gitattributes` (`export-ignore`, `export-subst`) change nothing. It is deleted afterwards;
+the attempt's `snapshot.json` lists what was left out.
+
+| Can read | Can't read |
+|---|---|
+| every file tracked at the reviewed commit | git history, other branches, `.git/config` |
+| | untracked and ignored files; this tool's records and artifacts |
+| | built-in secret names (`.env`, `.ssh`, …) even when tracked; submodules; symlinks that leave the snapshot |
+| | everything else: the checkout itself, your home and Claude configuration, `/tmp` |
+
+Its only tools are Read, Grep and Glob, so it runs nothing, changes nothing and has no network
+tool. No MCP server, hook, plugin, skill, slash command, repository or user `CLAUDE.md`, or
+user setting is loaded, and your session's own variables (`CLAUDECODE`, `CLAUDE_CODE_*`) are
+not passed on. Your login is: the run uses your Claude Code account or API key. Because it
+can't execute, the contract asks it for static traces labelled "not executed".
+
+That confinement is Claude Code's own tool restriction, **not an OS sandbox**. So:
+
+**Preflight.** Before approval and again before sending, the exact command line runs against a
+scripted model on loopback: free, about a second. The script asks for every escape at once:
+reads outside the snapshot (a temporary file, by `..`, the checkout, the records, the home and
+config directories), Grep and Glob outside it, Write, Edit, Bash, WebFetch, subagents and a
+placeholder tool. Each must be refused without leaking its canary, while a read inside the
+snapshot works. The prompt must arrive byte for byte, the instruction must reach the model,
+and a planted user configuration (instructions, a skill, hooks, allow rules, an extra directory, an MCP
+server) must not load. Otherwise nothing is sent. The same run resolves the model alias and
+reports the model's context window: a request estimated above 60% of it is refused.
+
+The Claude CLI version is **recorded, not checked against a list** as Codex's is: Claude Code
+updates itself often, and the preflight proves the installed version before every send. The
+run uses the exact binary the preflight ran, not the launcher link an update repoints.
+
 ## What counts as a review
 
 All of these, or it is not accepted:
@@ -122,10 +185,14 @@ All of these, or it is not accepted:
   `Reviewed commit:` line naming another commit;
 - the CLI exited 0 within the timeout, with one completed turn, no error event, and a
   non-empty reply that is the reviewer's last message;
-- only messages, reasoning, shell commands and the plan list appear in the events. Any other
-  item, including an MCP resource listing, or any unknown event, rejects the run;
-- at least one successful command printed the request HEAD, so the sandbox worked and the
-  reviewer looked at this revision from inside it;
+- only the allowed tools appear in the events, and any unknown event rejects the run.
+  **Codex:** messages, reasoning, shell commands and the plan list; any other item, including
+  an MCP resource listing, rejects it. **Claude:** Read, Grep and Glob; the session must start
+  in the snapshot with exactly those tools, no MCP server and the approved model; a subagent,
+  a successful read outside the snapshot, a compacted conversation or a refusal rejects it;
+- evidence that the reviewer looked at this revision: for Codex, a successful command that
+  printed the request HEAD (so the sandbox worked); for Claude, a successful Read in the
+  snapshot;
 - the bytes sent are the pinned request, and the reported input tokens are at least an eighth
   of its size in bytes;
 - HEAD, the tree, the request and the manifest are unchanged when it finishes.
@@ -133,7 +200,8 @@ All of these, or it is not accepted:
 **Accepting proves a review ran, not that it was good.** Read it.
 
 On delivery: that the CLI puts the whole prompt into the model's input is a host fact, tested
-at 313 KB and at the size limit. The per-run token floor is a weak backstop, because the
+for Codex at 313 KB and at the size limit, and for Claude at 320 KB (`probes/claude_exec.py`)
+and, with mixed bytes, by every preflight. The per-run token floor is a weak backstop, because the
 count is summed over every model call. What a real model server does with a very long
 conversation (for example compacting it) has not been observed.
 
@@ -204,7 +272,7 @@ Labels such as `BOOTSTRAP` or `GLOBAL-INSTRUCTIONS` are printed but don't fail i
 
 ## Limits
 
-- Tracked files, git history and `.git/config` are readable. A secret committed once, or a
+- Codex: tracked files, git history and `.git/config` are readable. A secret committed once, or a
   token written into a remote URL, can be read.
 - The profile is a snapshot. A file created while the review runs is not denied by name.
 - File **names** are not secret: a reviewer that lists a directory sees them. Only contents
@@ -222,5 +290,13 @@ Labels such as `BOOTSTRAP` or `GLOBAL-INSTRUCTIONS` are printed but don't fail i
   prose about a previous round. The developer instruction asks the reviewer not to.
 - `merge-check` compares trees. Commits after approval that cancel each other out are not
   seen, and it does not check whether the target branch has moved.
-- Verified only on Linux with Codex 0.169.1. Other versions are refused until the host probes
-  pass with them.
+- Claude: the reviewer can't run tests, git or anything else, and sees no history; a finding
+  is a static trace. Its confinement is the CLI's tool restriction, proved per send by the
+  preflight against a scripted model. A real model run with a real login is covered by
+  acceptance (the session's tools, MCP servers and model are checked from its own events), not
+  by the preflight.
+- Claude: a tracked file with a secret-like name (`.env.example`) is not in the snapshot at
+  all; the diff in the request still shows its changes.
+- Linux only. Codex is verified with 0.169.1, 0.174.0 and 0.177.3; other versions are refused
+  until the host probes pass with them. Claude Code was first observed at 2.1.346; each send is
+  proved by its preflight.

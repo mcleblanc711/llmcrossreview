@@ -33,10 +33,10 @@ from ..config import SAFE_EFFORT, SAFE_MODEL, CodexReviewer
 from ..errors import LLMCrossreviewError
 from ..gitx import Git
 from ..records import records_root
-from .base import Command, Transcript
+from .base import PROVIDER_REFUSAL, Command, Settings, Transcript
 
 NAME = "codex"
-VERIFIED_VERSIONS = ("0.169.1",)
+VERIFIED_VERSIONS = ("0.169.1", "0.174.0", "0.177.3")
 PROFILE_NAME = "reviewer"
 DEFAULT_TIMEOUT_S = 1800
 
@@ -102,11 +102,6 @@ INFRA_FAILURE = re.compile(
     r"bwrap:|Failed RTM_NEW|setting up uid map|No permissions to create a new namespace|"
     r"filesystem-restricted execution requires bubblewrap|"
     r"MCP tool call requires approval|error building bubblewrap",
-    re.IGNORECASE,
-)
-PROVIDER_REFUSAL = re.compile(
-    r"cybersecurity risk|cyber_policy|content[_ ]policy|usage[_ ]polic|"
-    r"flagged (?:for|as) |invalid_prompt|safety system",
     re.IGNORECASE,
 )
 
@@ -178,16 +173,6 @@ def require_no_project_config(root: Path) -> None:
                 f"review isolation requires no project Codex config: "
                 f"{parent / '.codex' / 'config.toml'} exists."
             )
-
-
-@dataclass(frozen=True)
-class Settings:
-    model: str
-    model_source: str
-    effort: str | None
-    effort_source: str
-    timeout_s: int
-    timeout_source: str
 
 
 def _user_settings(home: Path) -> dict[str, str]:
@@ -707,4 +692,14 @@ def parse_events(events: bytes, stderr: str = "") -> Transcript:
         input_tokens=input_tokens,
         provider_refusal=refusal,
         infra_failure=infra,
+    )
+
+
+def inspection_problem(transcript: Transcript, *, head: str) -> str | None:
+    """What is missing to show the reviewer looked at this revision, if anything."""
+    if any(c.succeeded and head in c.output for c in transcript.commands):
+        return None
+    return (
+        "no successful command showed the request HEAD, so nothing shows the reviewer "
+        "inspected this revision from its sandbox"
     )

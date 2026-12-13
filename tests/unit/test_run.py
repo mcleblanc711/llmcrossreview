@@ -305,6 +305,7 @@ def test_bytes_other_than_the_pinned_request_do_not_count() -> None:
         return accept.evaluate(
             transcript, reply=reply, returncode=0, timed_out=False, stale=(), head=head,
             nonce=nonce, request_bytes=400, request_sha256="1" * 64, delivered_sha256=delivered,
+            inspection=None,
         )  # fmt: skip
 
     assert judged("1" * 64).outcome == accept.ACCEPTED
@@ -408,7 +409,8 @@ def edit_manifest(prepared: PrepareResult, dotted: str, value: object) -> None:
         ("round", 3, "the next is cycle 1 round 1"),
         ("cycle", 2, "the next is cycle 1 round 1"),
         ("previous_reviewed", "1" * 40, "different previous review"),
-        ("roles.reviewer.adapter", "claude", "phase 2b"),
+        ("roles.reviewer.adapter", "claude", "contradict"),
+        ("roles.reviewer.adapter", "gemini", "unknown reviewer"),
         ("roles.same_model", True, "contradict"),
         ("request.path", ".llmcrossreview/requests/other.request.md", "describes"),
         ("verification.state", "trust me", "verification state"),

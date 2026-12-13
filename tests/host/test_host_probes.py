@@ -37,7 +37,9 @@ def run_probe(name: str, *args: str) -> subprocess.CompletedProcess[str]:
         "codex_exec",  # the real `review run` command line, against a fake model
         "codex_instructions",
         "codex_builder_limits",
+        "codex_builder_loop",  # a Codex builder drives the loop: sandbox, allow rule, guard
         "claude_confinement",
+        "claude_exec",  # the Claude reviewer's own preflight and command line
         "claude_hook_ask",
     ],
 )
@@ -53,6 +55,8 @@ def test_host_fact_still_holds(name: str) -> None:
         ("codex_sandbox", "FAIL  refused: ignored file beside tracked (main worktree)"),
         ("codex_exec", "FAIL  subagents are unavailable"),
         ("claude_confinement", "FAIL  outside read, absolute: attempted and refused"),
+        ("claude_exec", "FAIL  the adapter's preflight passes"),
+        ("codex_builder_loop", "FAIL  there, a paid `review run` with no grant refuses instead"),
     ],
 )
 def test_probe_detects_a_weakened_reviewer(name: str, expected_failure: str) -> None:

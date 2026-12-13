@@ -4,6 +4,10 @@ Observed behaviour that the design depends on. Re-run the probes after any CLI u
 result recorded for one version says nothing about another.
 
 Platform: Linux, Python 3.14.4, git 2.53.0. Claude Code **2.1.333**. Codex CLI **0.169.1**.
+
+**Re-run 2026-12-09 with Codex CLI 0.174.0** (Claude Code 2.1.340): `uv run pytest tests/host` 9/9 passed, including the three weakened-reviewer controls; `probes/codex_sandbox.py` 61/61 passed. 0.174.0 is added to `VERIFIED_VERSIONS`. The facts below were recorded on 0.169.1 and still hold on 0.174.0 as far as the probes check them.
+
+**Re-run 2026-12-12 with Codex CLI 0.177.3** (Claude Code 2.1.346): `uv run pytest tests/host` 9/9 passed, including the three weakened-reviewer controls; `probes/codex_sandbox.py` 61/61 passed. One change: `gpt-6.2-sol` is no longer offered `functions.request_user_input` (the `_async` one remains). The probe allows that one absence and still fails on any added tool. 0.177.3 is added to `VERIFIED_VERSIONS`.
 All checks below were free: no real model was called. `uv run pytest -v` reruns every probe;
 statements marked *manual* are one-off observations that no test repeats.
 
@@ -110,6 +114,60 @@ Facts for the acceptance check:
 Not shown: behaviour with a real login (OAuth, managed settings), a real model's event
 stream, or very large requests. One real run is still needed before relying on this adapter.
 
+## Claude as reviewer: the adapter (2026-12-12, Claude Code 2.1.346)
+
+`python3 probes/claude_exec.py` — 6/6, and `probes/claude_confinement.py` — 29/29. The
+adapter's preflight (`llmcrossreview.reviewers.claude.preflight`) runs the same kind of check
+before every send.
+
+| Check | Result |
+|---|---|
+| A 331 KB prompt on stdin, with CRLF, NUL and non-ASCII | one user text block, **byte for byte** |
+| `--model opus` | `claude-opus-5-5` in the init event and in the API request |
+| `--effort high` | `output_config.effort = "high"` in the API request |
+| `--append-system-prompt` | in the system prompt |
+| Repository `CLAUDE.md` in the working directory | not in the model input |
+| A user skill in `~/.claude/skills` | not in the model input; with the restrictions removed and the Skill tool on, its description is |
+
+**Which flag does the work.** With `--restricted` present, removing `--safe-mode`,
+`--setting-sources ""` and `--strict-mcp-config` changed nothing observable: a planted user
+`CLAUDE.md`, user hooks, allow rules, an extra directory and a user MCP server (in
+`.claude.json`) all stayed out. With all four removed, the `CLAUDE.md` reached the model, the
+hooks ran (`system/hook_response` events) and the MCP server appeared in the init event
+(`source: user`). So the planted canaries can fail, and the three flags are kept as a second
+layer that the preflight can't tell apart from the first.
+
+**Weakenings the preflight caught:** `--add-dir /tmp` (outside reads succeed), no `--tools`
+(18 tools offered, including Task, Edit, Write and WebSearch), no `--restricted` (outside
+reads succeed), no `--append-system-prompt`, and `bypassPermissions` (refused by the CLI in
+restricted mode, so the preflight's scripted reply never came back).
+
+The scripted model produced `system` (`ui_invalidate`, `init`, `permission_denied`), `assistant`,
+`user` and `result` events. The init event lists agent types (`claude`, `Explore`, …) and plugins,
+but its tool list is only Glob, Grep and Read, and calls to Agent or Task get "No such tool
+available". The `result` event carries the reply text, the summed usage including cache
+tokens, and the model's context window (1,000,000 for `claude-opus-5-5`).
+
+**Logged-in review, 2026-12-13 UTC, Claude Code 2.1.346.** The session offered the same three
+tools and no MCP servers. A paid run emitted two additional event types before a successful
+result. The original parser rejected the run on those events alone. Minimal examples with
+synthetic counts follow.
+
+```jsonl
+{"type":"system","subtype":"thinking_tokens","estimated_tokens":1,"estimated_tokens_delta":1}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}
+```
+
+The 55 [thinking updates](https://code.claude.com/docs/en/agent-sdk/typescript#sdkthinkingtokensmessage)
+reported progress. Only result usage counts toward prompt delivery. All four rate-limit
+events had `status: allowed` and `overageStatus: rejected`. The latter describes extra usage.
+The parser also recognizes the [documented warning](https://code.claude.com/docs/en/agent-sdk/python#ratelimitinfo)
+`allowed_warning`, which this run did not emit. A rejected, missing or unrecognized primary
+status blocks acceptance.
+
+The launcher `~/.local/bin/claude` is a link to a versioned binary, and updates repoint it, so
+the adapter runs the resolved binary that its preflight ran.
+
 ## Terminal approval
 
 | From | Open `/dev/tty` | Allocate its own pty |
@@ -142,9 +200,31 @@ could answer in this headless test). Bypass mode and interactive sessions were n
 | Network | refused |
 
 Consequences: `prepare`, gates and job state must write only inside the worktree. The cycle
-lock and record mirror (in the git common directory) are written only by `run`, which a human
-starts from their own terminal. A project that needs network for its gates will need an
-escalation or a terminal.
+lock and record mirror (in the git common directory) are written only by `run`. A project that
+needs network for its gates will need an escalation or a terminal.
+
+### Driving the loop (2026-12-12, Codex 0.177.3)
+
+`python3 probes/codex_builder_loop.py` — 18/18. Part one runs each loop command in the real
+`:workspace` sandbox and outside it: `items`, `next`, `roles show`, `gates run`, `author init`,
+`author check`, `review prepare`, `review status`, `jobs list` and `merge-check` behave the
+same. `review run` is refused (the records under `.git`), with a message naming the rule.
+`jobs wait` reads a worker's lock with a shared `flock` on a read-only descriptor, so it needs
+no write access. Part two is `codex exec --sandbox workspace-write` against a fake model:
+
+| Observed | Result |
+|---|---|
+| `prefix_rule(pattern=["llmcrossreview", "review", "run"], decision="allow")` | that command runs **outside** the sandbox: writes `.git`, has network; its dry run passes |
+| the same rule, `llmcrossreview review status` | stays sandboxed |
+| `exec_command` with `tty: true` | the command **has a controlling terminal**, and the model can write to it |
+| variables in every command Codex runs | `CODEX_THREAD_ID`, `CODEX_SESSION_ID`, `CODEX_TOOL_CALL_ID`, `CODEX_SANDBOX_NETWORK_DISABLED` (set even when escalated) |
+| a paid `review run` there, no grant | refuses ("agent session"), never shows the prompt |
+| a child started with `start_new_session` by an allowed command | outlives it, and `codex exec` |
+| a skill in `~/.agents/skills`, `$CODEX_HOME/skills`, `.agents/skills` or `.codex/skills` | offered to the builder (as observed in `codex exec`) |
+
+`--sabotage` hides the session variables from the tool: the paid run then stops at "Type
+'send' to approve:" on the terminal Codex gave it. That is the hole the agent-session check
+closes. A child of a **sandboxed** command did not outlive it.
 
 ## Jobs
 
@@ -158,4 +238,3 @@ that launched it had returned.
 
 - MCP approval and tool-timeout behaviour, and job survival across an MCP host restart
   (needs the server; phase 3).
-- One real Claude reviewer run with a logged-in CLI (paid; phase 2b).

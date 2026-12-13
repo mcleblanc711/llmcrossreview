@@ -10,7 +10,8 @@ Codex upgrade or a config edit still stops the next send with the term that diff
 - where the policy is read from (``base``, ``head`` or ``bootstrap``), the policy ref, and the
   exact bytes of the config file, so a branch can't widen ``readable_ignored`` or change the
   gates or reviewer settings under a ``--policy-from head`` grant;
-- the resolved model, effort and timeout, and the Codex CLI version;
+- the resolved model, effort and timeout, and the Codex CLI version (a Claude reviewer's CLI
+  version is recorded, not bound: its preflight proves the installed version on every send);
 - ``readable_ignored`` and any global instruction files, with their digests.
 
 The commit, round and request may differ: that is what lets the review loop go on without a
@@ -74,7 +75,7 @@ def terms(
     model: str,
     effort: str | None,
     timeout_s: int,
-    codex_version: str,
+    codex_version: str | None,
     readable_ignored: Sequence[str],
     global_instructions: Iterable[tuple[str, str]],
 ) -> dict[str, Any]:

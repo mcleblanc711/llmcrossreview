@@ -20,18 +20,21 @@ from typing import Any
 from . import __version__, approval, contracts, grants, jobs
 from . import cycle as cycle_mod
 from . import gates as gates_mod
+from .config import Config
 from .errors import LLMCrossreviewError
 from .gitx import Git
 from .policy import Policy, load_pinned, load_policy
 from .records import INSUFFICIENT, FileLock, ItemRecords, dump_json, now, write_new
 from .request import END_MARKER_PREFIX
-from .reviewers import codex
+from .reviewers import claude, codex
+from .reviewers.base import Settings
 
 REQUEST_SUFFIX = ".request.md"
 DRAFT_SUFFIX = ".request.draft.md"
 FULL_HASH = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 HEX = re.compile(r"[0-9a-f]{16,64}")
 VERIFICATION_STATES = ("gates-passed", "gates-none", "not-verified", "draft")
+REVIEWERS = (codex.NAME, claude.NAME)
 DIRTY_SHOWN = 10
 
 
@@ -81,9 +84,10 @@ class RunPlan:
     manifest: bytes
     manifest_path: Path
     request_file: Path
-    settings: codex.Settings
-    codex_version: str
-    profile: codex.Profile
+    settings: Settings
+    reviewer_version: str
+    profile: codex.Profile | None  # Codex: the sandbox profile
+    reviewer_binary: str | None  # Claude: the versioned binary the preflight ran
     checks: tuple[str, ...]
     labels: tuple[str, ...]
     global_instructions: tuple[tuple[str, str], ...]
@@ -197,7 +201,103 @@ def require_unchanged(git: Git, head: str) -> None:
         )
 
 
+@dataclass(frozen=True)
+class Ready:
+    """What one reviewer's free checks established, and what a send would use."""
+
+    reviewer: str
+    settings: Settings
+    version: str
+    checks: tuple[str, ...]
+    profile: codex.Profile | None = None
+    binary: str | None = None
+    global_instructions: tuple[tuple[str, str], ...] = ()
+    readable_ignored: tuple[str, ...] = ()
+
+
+def _codex_ready(git: Git, options: RunOptions, config: Config, pins: Pins) -> Ready:
+    # Before any codex command runs in the repository.
+    codex.require_no_project_config(git.root)
+    version = codex.require_verified_version()
+    home = codex.codex_home()
+    instructions = codex.global_instructions(home)
+    if instructions and not options.allow_global_instructions:
+        raise LLMCrossreviewError(
+            f"{instructions[0][0]} would reach the reviewer, and no Codex setting keeps it "
+            "out. Move it aside, or pass --allow-global-instructions to send it, labelled."
+        )
+    settings = codex.resolve_settings(
+        config.codex, home, model=options.model, effort=options.effort, timeout_s=options.timeout_s
+    )
+    profile = codex.build_profile(git, config.codex.readable_ignored, config.artifacts_dir)
+    checks = codex.preflight(git, profile, head=pins.head, artifacts_dir=config.artifacts_dir)
+    return Ready(
+        codex.NAME,
+        settings,
+        version,
+        checks,
+        profile=profile,
+        global_instructions=instructions,
+        readable_ignored=config.codex.readable_ignored,
+    )
+
+
+def _claude_ready(
+    git: Git,
+    config: Config,
+    head: str,
+    *,
+    model: str | None,
+    effort: str | None,
+    timeout_s: int | None,
+    request_bytes: int | None,
+) -> Ready:
+    """Resolve the settings, then prove the exact command line in the free preflight."""
+    settings = claude.resolve_settings(
+        config.claude, claude.config_dir(), model=model, effort=effort, timeout_s=timeout_s
+    )
+    found = claude.preflight(git, settings, head=head, artifacts_dir=config.artifacts_dir)
+    window = found.context_window
+    estimate = int((request_bytes or 0) * claude.TOKENS_PER_BYTE)
+    if window is not None and estimate > window * claude.MAX_CONTEXT_SHARE:
+        raise LLMCrossreviewError(
+            f"the request is about {estimate:,} tokens; {found.settings.model} has a "
+            f"{window:,}-token context, which leaves too little room to read the code. Split "
+            "the change, or pick a model with a larger context."
+        )
+    return Ready(claude.NAME, found.settings, found.version, found.checks, binary=found.binary)
+
+
+def _terms(
+    git: Git,
+    builder: str,
+    reviewer: str,
+    contract_id: str,
+    contract_digest: str,
+    policy: Policy,
+    ready: Ready,
+) -> dict[str, Any]:
+    """Codex sends bind its CLI version. Claude sends prove the installed CLI before each one
+    (its preflight), and Claude Code updates itself often, so its version is recorded, not
+    bound."""
+    return grants.terms(
+        clone=str(git.common_dir()),
+        builder=builder,
+        reviewer=reviewer,
+        contract_id=contract_id,
+        contract_digest=contract_digest,
+        policy=policy,
+        model=ready.settings.model,
+        effort=ready.settings.effort,
+        timeout_s=ready.settings.timeout_s,
+        codex_version=ready.version if reviewer == codex.NAME else None,
+        readable_ignored=ready.readable_ignored,
+        global_instructions=ready.global_instructions,
+    )
+
+
 def _check_request(data: bytes, pins: Pins) -> None:
+    """The request is exactly what prepare wrote, and something the reviewer can receive."""
     if _sha256(data) != pins.request_sha256 or len(data) != pins.request_bytes:
         raise LLMCrossreviewError(
             "the request file does not match its manifest (it changed after prepare); "
@@ -210,9 +310,9 @@ def _check_request(data: bytes, pins: Pins) -> None:
     except UnicodeDecodeError as exc:
         raise LLMCrossreviewError(
             f"the request is not valid UTF-8 (byte {exc.start}), usually a diff of a file in "
-            "another encoding. Codex can't receive it byte for byte, so it is not sent."
+            "another encoding. The reviewer can't receive it byte for byte, so it is not sent."
         ) from None
-    if len(text) > codex.MAX_INPUT_CHARS:
+    if pins.reviewer == codex.NAME and len(text) > codex.MAX_INPUT_CHARS:
         raise LLMCrossreviewError(
             f"the request is {len(text):,} characters; Codex accepts at most "
             f"{codex.MAX_INPUT_CHARS:,}. It is never truncated: split the change."
@@ -292,11 +392,8 @@ def plan(git: Git, options: RunOptions) -> RunPlan:
         raise LLMCrossreviewError("the pinned policy names another contract than the manifest.")
     gates_mod.artifacts_root(git, config)
 
-    if pins.reviewer != codex.NAME:
-        raise LLMCrossreviewError(
-            f"the reviewer is {pins.reviewer}; only a Codex reviewer can be run in this "
-            "version (the Claude adapter is phase 2b)."
-        )
+    if pins.reviewer not in REVIEWERS:
+        raise LLMCrossreviewError(f"the manifest names an unknown reviewer {pins.reviewer!r}.")
     if pins.same_model != (pins.builder == pins.reviewer):
         raise LLMCrossreviewError("the manifest's roles contradict its same-model flag.")
     if pins.same_model and config.same_model != "allow-labelled":
@@ -304,27 +401,21 @@ def plan(git: Git, options: RunOptions) -> RunPlan:
 
     _check_round(ItemRecords(git, pins.item), pins)
 
-    # Before any codex command runs in the repository.
-    codex.require_no_project_config(git.root)
-    version = codex.require_verified_version()
-    home = codex.codex_home()
-    instructions = codex.global_instructions(home)
-    if instructions and not options.allow_global_instructions:
-        raise LLMCrossreviewError(
-            f"{instructions[0][0]} would reach the reviewer, and no Codex setting keeps it "
-            "out. Move it aside, or pass --allow-global-instructions to send it, labelled."
+    if pins.reviewer == codex.NAME:
+        ready = _codex_ready(git, options, config, pins)
+    else:
+        ready = _claude_ready(
+            git,
+            config,
+            pins.head,
+            model=options.model,
+            effort=options.effort,
+            timeout_s=options.timeout_s,
+            request_bytes=len(data),
         )
-    settings = codex.resolve_settings(
-        config.codex,
-        home,
-        model=options.model,
-        effort=options.effort,
-        timeout_s=options.timeout_s,
-    )
-    profile = codex.build_profile(git, config.codex.readable_ignored, config.artifacts_dir)
-    checks = codex.preflight(git, profile, head=pins.head, artifacts_dir=config.artifacts_dir)
-    # The preflight ran in the tree: it must have left nothing behind.
+    # The preflight ran beside the tree: it must have left nothing behind.
     require_unchanged(git, pins.head)
+    settings, instructions = ready.settings, ready.global_instructions
 
     labels = []
     if pins.same_model:
@@ -336,6 +427,15 @@ def plan(git: Git, options: RunOptions) -> RunPlan:
     if instructions:
         labels.append("GLOBAL-INSTRUCTIONS")
 
+    reviewer_inputs: dict[str, Any] = (
+        {
+            "codex_version": ready.version,
+            "readable_ignored": list(config.codex.readable_ignored),
+            "global_instructions": [f"{path} sha256 {digest}" for path, digest in instructions],
+        }
+        if pins.reviewer == codex.NAME
+        else {"claude_cli": f"{ready.version} at {ready.binary}"}
+    )
     action = approval.Action(
         "review-run",
         {
@@ -357,26 +457,12 @@ def plan(git: Git, options: RunOptions) -> RunPlan:
             "model": f"{settings.model} (from {settings.model_source})",
             "effort": f"{settings.effort or 'default'} (from {settings.effort_source})",
             "timeout_s": settings.timeout_s,
-            "codex_version": version,
-            "readable_ignored": list(config.codex.readable_ignored),
-            "global_instructions": [f"{path} sha256 {digest}" for path, digest in instructions],
+            **reviewer_inputs,
             "labels": labels,
         },
     )
-    terms = grants.terms(
-        clone=str(git.common_dir()),
-        builder=pins.builder,
-        reviewer=pins.reviewer,
-        contract_id=pins.contract_id,
-        contract_digest=pins.contract_digest,
-        policy=policy,
-        model=settings.model,
-        effort=settings.effort,
-        timeout_s=settings.timeout_s,
-        codex_version=version,
-        readable_ignored=config.codex.readable_ignored,
-        global_instructions=instructions,
-    )
+    terms = _terms(git, pins.builder, pins.reviewer, pins.contract_id, pins.contract_digest,
+                   policy, ready)  # fmt: skip
     return RunPlan(
         pins=pins,
         policy=policy,
@@ -385,9 +471,10 @@ def plan(git: Git, options: RunOptions) -> RunPlan:
         manifest_path=manifest_path,
         request_file=request_file,
         settings=settings,
-        codex_version=version,
-        profile=profile,
-        checks=checks,
+        reviewer_version=ready.version,
+        profile=ready.profile,
+        reviewer_binary=ready.binary,
+        checks=ready.checks,
         labels=tuple(labels),
         global_instructions=instructions,
         action=action,
@@ -462,11 +549,20 @@ def new_grant(
         raise LLMCrossreviewError("set both roles: [roles] in the config, or --builder/--reviewer.")
     if builder == reviewer:
         raise LLMCrossreviewError("a standing grant never covers a same-model review.")
-    if reviewer != codex.NAME:
-        raise LLMCrossreviewError(
-            f"the reviewer is {reviewer}; only a Codex reviewer can be run in this version."
-        )
     contract = contracts.load(config.contract)
+    if reviewer == claude.NAME:
+        ready = _claude_ready(
+            git, config, head, model=model, effort=effort, timeout_s=timeout_s, request_bytes=None
+        )
+        terms = _terms(git, builder, reviewer, contract.id, contract.digest, policy, ready)
+        return grants.build(
+            items=items,
+            sends=sends,
+            hours=hours,
+            terms_=terms,
+            check_in_after=check_in_after,
+            max_rounds=max_rounds,
+        )
     home = codex.codex_home()
     instructions = codex.global_instructions(home)
     if instructions and not allow_global_instructions:
@@ -519,16 +615,17 @@ def _start(
     directory = records.new_attempt()
     write_new(directory / "request.md", ready.request)
     write_new(directory / "manifest.json", ready.manifest)
-    write_new(
-        directory / "sandbox.json",
-        dump_json(
-            {
-                "denied": list(ready.profile.denied),
-                "readable_ignored": list(ready.profile.readable_ignored),
-                "preflight": list(ready.checks),
-            }
-        ),
-    )
+    if ready.profile is not None:
+        write_new(
+            directory / "sandbox.json",
+            dump_json(
+                {
+                    "denied": list(ready.profile.denied),
+                    "readable_ignored": list(ready.profile.readable_ignored),
+                    "preflight": list(ready.checks),
+                }
+            ),
+        )
     # Roles and contract lock when the first paid review of the cycle is sent.
     if where.lock is None or where.lock.contract_digest is None:
         records.append_cycle_event(
@@ -572,25 +669,41 @@ def _start(
             "digest": pins.policy_digest,
         },
         "reviewer_settings": asdict(ready.settings),
-        "codex_version": ready.codex_version,
-        "developer_instructions": codex.DEVELOPER_INSTRUCTIONS,
+        f"{pins.reviewer}_version": ready.reviewer_version,
         "global_instructions": [list(pair) for pair in ready.global_instructions],
-        "reviewer_could_read": [
-            "every tracked file",
-            "the git directory: history, other branches, and .git/config",
-            "system programs and libraries, and the Codex install",
-            *(f"ignored path {path}" for path in ready.profile.readable_ignored),
-        ],
-        "denied_paths": len(ready.profile.denied),
         "preflight": list(ready.checks),
         "sent_at": now(),
     }
+    if ready.profile is not None:
+        argv = codex.exec_command(
+            ready.profile, ready.settings, root=git.root, output=directory / "candidate.md"
+        )
+        receipt |= {
+            "developer_instructions": codex.DEVELOPER_INSTRUCTIONS,
+            "reviewer_could_read": [
+                "every tracked file",
+                "the git directory: history, other branches, and .git/config",
+                "system programs and libraries, and the Codex install",
+                *(f"ignored path {path}" for path in ready.profile.readable_ignored),
+            ],
+            "denied_paths": len(ready.profile.denied),
+        }
+    else:
+        assert ready.reviewer_binary is not None
+        argv = claude.command(ready.reviewer_binary, ready.settings)
+        receipt |= {
+            "developer_instructions": claude.DEVELOPER_INSTRUCTIONS,
+            "reviewer_could_read": [
+                "a snapshot of the files tracked at the reviewed commit, without secret names "
+                "(no git history, no ignored or untracked file); see snapshot.json",
+            ],
+        }
     job = {
         "root": str(git.root),
         "item": pins.item,
-        "argv": codex.exec_command(
-            ready.profile, ready.settings, root=git.root, output=directory / "candidate.md"
-        ),
+        "reviewer": pins.reviewer,
+        "argv": argv,
+        "model": ready.settings.model,
         "timeout_s": ready.settings.timeout_s,
         "head": pins.head,
         "nonce": pins.nonce,
