@@ -40,7 +40,18 @@ Confirm = Callable[[str, str], bool]
 
 
 class NoTerminal(LLMCrossreviewError):
-    """There is no controlling terminal to ask at."""
+    """There is no controlling terminal to ask at, or none the operator alone can answer."""
+
+
+# Set in every command an agent runs (observed: `probes/codex_builder_escalation.py`). Such a
+# command may still have a terminal: Codex gives one on request and its model can type into
+# it. A prompt there could be answered by the agent it guards against.
+AGENT_SESSION_VARIABLES = ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDECODE")
+
+
+def agent_session() -> str | None:
+    """The variable that shows this runs inside an agent session, or None."""
+    return next((name for name in AGENT_SESSION_VARIABLES if os.environ.get(name)), None)
 
 
 @dataclass(frozen=True)
@@ -168,8 +179,13 @@ def require(action: Action, confirm: Confirm, standing: Standing | None = None) 
             if action.kind == "review-run"
             else ""
         )
+        where = (
+            f"this runs inside an agent session ({agent_session()} is set)"
+            if agent_session()
+            else "there is no controlling terminal"
+        )
         raise LLMCrossreviewError(
-            f"This needs your approval and there is no controlling terminal.\n\n"
+            f"This needs your approval and {where}.\n\n"
             f"{action.describe()}\n\nIn your own terminal, run:\n\n"
             f"    llmcrossreview approve {action.id}\n\nthen run this command again. "
             f"Or run this command yourself in a terminal. Nothing was sent or changed."
@@ -183,10 +199,17 @@ def require(action: Action, confirm: Confirm, standing: Standing | None = None) 
 def tty_confirm(text: str, word: str, purpose: str = "to approve") -> bool:
     """Show ``text`` on the controlling terminal and require the operator to type ``word``.
 
-    Reading ``/dev/tty`` rather than stdin keeps an agent's piped input from answering. This
-    stops accidents by cooperating agents; a process that allocates its own terminal can still
-    answer, so it is not a security boundary.
+    Reading ``/dev/tty`` rather than stdin keeps an agent's piped input from answering, and
+    nothing is asked inside an agent session, whose terminal the agent may control. This stops
+    accidents by cooperating agents; a process that allocates its own terminal and hides its
+    session can still answer, so it is not a security boundary.
     """
+    agent = agent_session()
+    if agent is not None:
+        raise NoTerminal(
+            f"this runs inside an agent session ({agent} is set), whose terminal the agent "
+            "could answer. Run it yourself in your own terminal."
+        )
     # A terminal is not seekable, so a buffered "r+" file object cannot be opened on it; use
     # the raw descriptor for both directions.
     try:

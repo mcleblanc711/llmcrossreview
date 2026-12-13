@@ -300,6 +300,7 @@ def test_the_preflight_passes_and_resolves_the_model(repo: Repo, fake_claude: Fa
         ({"mcp_servers": [{"name": "planted", "status": "failed"}]}, "MCP servers"),
         ({"drop_instructions": True}, "instructions did not reach"),
         ({"load_user_instructions": True}, "planted user instructions"),
+        ({"load_user_skills": True}, "planted user instructions"),
         ({"mangle_prompt": True}, "byte for byte"),
         ({"drop_effort": True}, "was not applied"),
         ({"init_model": "claude-else"}, "is not the session's"),

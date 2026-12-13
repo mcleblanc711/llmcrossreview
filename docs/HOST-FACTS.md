@@ -127,6 +127,7 @@ before every send.
 | `--effort high` | `output_config.effort = "high"` in the API request |
 | `--append-system-prompt` | in the system prompt |
 | Repository `CLAUDE.md` in the working directory | not in the model input |
+| A user skill in `~/.claude/skills` | not in the model input; with the restrictions removed and the Skill tool on, its description is |
 
 **Which flag does the work.** With `--restricted` present, removing `--safe-mode`,
 `--setting-sources ""` and `--strict-mcp-config` changed nothing observable: a planted user
@@ -182,9 +183,31 @@ could answer in this headless test). Bypass mode and interactive sessions were n
 | Network | refused |
 
 Consequences: `prepare`, gates and job state must write only inside the worktree. The cycle
-lock and record mirror (in the git common directory) are written only by `run`, which a human
-starts from their own terminal. A project that needs network for its gates will need an
-escalation or a terminal.
+lock and record mirror (in the git common directory) are written only by `run`. A project that
+needs network for its gates will need an escalation or a terminal.
+
+### Driving the loop (2026-12-12, Codex 0.177.3)
+
+`python3 probes/codex_builder_loop.py` — 18/18. Part one runs each loop command in the real
+`:workspace` sandbox and outside it: `items`, `next`, `roles show`, `gates run`, `author init`,
+`author check`, `review prepare`, `review status`, `jobs list` and `merge-check` behave the
+same. `review run` is refused (the records under `.git`), with a message naming the rule.
+`jobs wait` reads a worker's lock with a shared `flock` on a read-only descriptor, so it needs
+no write access. Part two is `codex exec --sandbox workspace-write` against a fake model:
+
+| Observed | Result |
+|---|---|
+| `prefix_rule(pattern=["llmcrossreview", "review", "run"], decision="allow")` | that command runs **outside** the sandbox: writes `.git`, has network; its dry run passes |
+| the same rule, `llmcrossreview review status` | stays sandboxed |
+| `exec_command` with `tty: true` | the command **has a controlling terminal**, and the model can write to it |
+| variables in every command Codex runs | `CODEX_THREAD_ID`, `CODEX_SESSION_ID`, `CODEX_TOOL_CALL_ID`, `CODEX_SANDBOX_NETWORK_DISABLED` (set even when escalated) |
+| a paid `review run` there, no grant | refuses ("agent session"), never shows the prompt |
+| a child started with `start_new_session` by an allowed command | outlives it, and `codex exec` |
+| a skill in `~/.agents/skills`, `$CODEX_HOME/skills`, `.agents/skills` or `.codex/skills` | offered to the builder (as observed in `codex exec`) |
+
+`--sabotage` hides the session variables from the tool: the paid run then stops at "Type
+'send' to approve:" on the terminal Codex gave it. That is the hole the agent-session check
+closes. A child of a **sandboxed** command did not outlive it.
 
 ## Jobs
 

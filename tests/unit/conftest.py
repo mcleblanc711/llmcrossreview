@@ -16,7 +16,7 @@ import sys
 
 import pytest
 
-from llmcrossreview import author, contracts, cycle, jobs, run, trust
+from llmcrossreview import approval, author, contracts, cycle, jobs, run, trust
 from llmcrossreview.gitx import Git
 from llmcrossreview.policy import load_policy
 from llmcrossreview.records import APPROVE, ItemRecords, now
@@ -349,6 +349,9 @@ def isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.delenv("GIT_DIR", raising=False)
     monkeypatch.delenv("GIT_WORK_TREE", raising=False)
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    # The suite may itself run inside an agent session, where nothing is ever asked.
+    for name in approval.AGENT_SESSION_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
 
 
 def make_repo(root: Path, config: str | bool | None = None) -> Repo:

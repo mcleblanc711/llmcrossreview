@@ -5,9 +5,9 @@ description: Use in a repository with a committed .llmcrossreview.toml when the 
 
 # Milestone review loop (llmcrossreview)
 
-You are the **builder**. Another model reviews. Your job is to carry each item from brief to an
-accepted APPROVE with as few stops as possible, and to tell the user (often on their phone)
-exactly what you need at each stop.
+You are the **builder** (Claude Code or Codex). Another model reviews. Your job is to carry each
+item from brief to an accepted APPROVE with as few stops as possible, and to tell the user
+(often on their phone) exactly what you need at each stop.
 
 ## Never
 
@@ -21,12 +21,25 @@ exactly what you need at each stop.
 - Edit the request or manifest files, the records, or `.llmcrossreview.toml` (that includes
   `llmcrossreview roles set`), or run `codex` or `claude` as a reviewer yourself.
 - Push, open a PR or merge without the user's say-so in this session.
+- Answer an approval prompt, or ask for a terminal (tty) for an `llmcrossreview` command.
+
+## Running the commands
+
+- Run each `llmcrossreview` command on its own, from the repository root: not after `cd … &&`,
+  not in a pipe or `sh -c`, and without a terminal.
+- **Codex:** every step works inside your sandbox except `review run`, which leaves it only
+  through the user's allow rule for exactly `llmcrossreview review run`. If it fails with
+  "the system refused this", stop and ask the user to run `llmcrossreview roles --check` in
+  their terminal; don't ask for escalation to get round it. Git commands that write `.git`
+  (`switch`, `add`, `commit`) need the user's rules or OK as usual.
+- `jobs wait` can take as long as the review (up to 30 minutes). If your shell returns before
+  it finishes, run it again.
 
 ## The loop
 
 1. **Pick the item.** `llmcrossreview next` (or the item the user named). `llmcrossreview items`
    shows every item and its state. Read the brief or backlog row and work on a branch.
-   `llmcrossreview roles <ID>` shows who reviews it and with which model; if it reports
+   `llmcrossreview roles show <ID>` shows who reviews it and with which model; if it reports
    `LOCKED` or `NOT SET`, stop and tell the user.
 2. **Build** until the acceptance criteria are met. Commit. The tree must be clean.
 3. **Gates.** `llmcrossreview gates run`. Fix and re-run until it passes.
@@ -79,7 +92,8 @@ user confirmed a round, ask again.
 ## Notify
 
 At every stop, and after each verdict, send the user a push notification if the
-`PushNotification` tool is available, then write the same in the session. Keep it to what they
+`PushNotification` tool is available, then write the same in the session (Codex: as your
+message, which ends the turn). Keep it to what they
 need on a phone:
 
 ```

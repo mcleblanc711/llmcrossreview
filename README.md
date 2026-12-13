@@ -58,9 +58,9 @@ id first.
 To let an agent carry items through their rounds while you are away, approve several sends
 ahead of time with `llmcrossreview grant create` (terminal; `--permanent` for one that never
 expires; `--check-in-after` and `--max-rounds` bound how many rounds it carries before you
-confirm more in chat), and see what to build next with `llmcrossreview items` and `next`. A Claude Code
-skill drives the loop and notifies your phone:
-`docs/AUTOMATION.md`.
+confirm more in chat), and see what to build next with `llmcrossreview items` and `next`. One skill
+drives the loop for either builder, Claude Code or Codex; a Codex builder also needs one allow
+rule, which `llmcrossreview roles --check` prints: `docs/AUTOMATION.md`.
 
 `prepare` pins HEAD, the diff base and the policy ref to full hashes. It requires a clean tree
 and runs every gate, then checks the tree and HEAD again. It refuses to write anything if a gate
@@ -109,6 +109,7 @@ may need an AppArmor profile that allows `userns`.
 | `probes/codex_exec.py` | What does the real `codex exec` command send the model, and allow it to do? |
 | `probes/codex_instructions.py` | Do repository instructions reach a Codex reviewer? |
 | `probes/codex_builder_limits.py` | What can run inside a Codex builder sandbox? |
+| `probes/codex_builder_loop.py` | Can a Codex builder drive the loop: sandbox, allow rule, no self-approval? |
 | `probes/claude_confinement.py` | What is a Claude reviewer refused? |
 | `probes/claude_exec.py` | Does the Claude reviewer's own preflight pass, and does its command line deliver the request? |
 | `probes/claude_hook_ask.py` | Does a hook's `ask` override an allow rule? |

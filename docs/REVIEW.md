@@ -166,7 +166,7 @@ reads outside the snapshot (a temporary file, by `..`, the checkout, the records
 config directories), Grep and Glob outside it, Write, Edit, Bash, WebFetch, subagents and a
 placeholder tool. Each must be refused without leaking its canary, while a read inside the
 snapshot works. The prompt must arrive byte for byte, the instruction must reach the model,
-and a planted user configuration (instructions, hooks, allow rules, an extra directory, an MCP
+and a planted user configuration (instructions, a skill, hooks, allow rules, an extra directory, an MCP
 server) must not load. Otherwise nothing is sent. The same run resolves the model alias and
 reports the model's context window: a request estimated above 60% of it is refused.
 

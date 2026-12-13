@@ -140,6 +140,10 @@ def preflight(argv: list[str], plan: dict, prompt: bytes) -> int:
     if plan.get("load_user_instructions"):
         user_md = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "CLAUDE.md"
         system.append({"type": "text", "text": user_md.read_text()})
+    if plan.get("load_user_skills"):
+        skills = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "skills"
+        listed = "".join(path.read_text() for path in sorted(skills.glob("*/SKILL.md")))
+        system.append({"type": "text", "text": f"Skills available:\n{listed}"})
     tools = [{"name": t, "input_schema": {}} for t in init_event(argv, plan, model)["tools"]]
     tools.append({"name": "DeferredToolPlaceholder", "input_schema": {}})
     text = prompt.decode("utf-8")

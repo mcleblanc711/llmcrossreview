@@ -104,22 +104,55 @@ Briefs are ordered by file name, so name them to sort in build order: `M01-schem
 `M02-ingest.md`, … Backlog rows keep their CSV order. The state comes from this clone's review
 records, like `merge-check`.
 
-## The Claude Code skill
+## The loop skill
 
-`integrations/claude/skills/milestone-review/SKILL.md` tells Claude, as builder, how to run the
-loop: build, gates, author file, prepare, dry run, send under a grant, wait, reproduce and fix
+`integrations/claude/skills/milestone-review/SKILL.md` tells the builder, Claude or Codex, how to
+run the loop: build, gates, author file, prepare, dry run, send under a grant, wait, reproduce and fix
 findings, next round, `merge-check`, next item. It stops and sends a push notification when it
 needs you: no grant covers a send, a reply was not accepted, the next round is past the
 grant's check-in point or cap (it asks in chat; see Round limits), or an approved item needs
 landing. It never approves, grants, pushes or merges.
 
-Install it for your user (every repository) or one project:
+Install it for your user (every repository), from your llmcrossreview checkout:
 
 ```bash
-ln -s "$PWD/integrations/claude/skills/milestone-review" ~/.claude/skills/milestone-review
+ln -s "$PWD/integrations/claude/skills/milestone-review" ~/.claude/skills/milestone-review  # Claude
+mkdir -p ~/.agents/skills
+ln -s "$PWD/integrations/claude/skills/milestone-review" ~/.agents/skills/milestone-review  # Codex
 ```
 
+`llmcrossreview roles --check` says whether the project's builder is ready, and what is
+missing. Neither reviewer sees the skill: the Codex reviewer loads no skills, and the Claude
+reviewer's preflight plants one and checks that it stays out.
+
+### A Codex builder
+
+Codex runs commands in a sandbox that can write only the worktree and `/tmp`, with no network.
+Every step of the loop works there except `review run`: it writes the records under `.git` and
+the approval state under your home directory, and its reviewer needs the network. Allow that
+one command out of the sandbox with a rule (the line `roles --check` prints):
+
+```bash
+echo 'prefix_rule(pattern=["llmcrossreview", "review", "run"], decision="allow")' \
+  >> ~/.codex/rules/default.rules
+```
+
+The rule matches exactly `llmcrossreview review run …`; `approve`, `grant` and `trust` stay
+sandboxed. A send still needs a standing grant whose terms match, as for Claude: the rule only
+lets the command write its records.
+
+**Nothing asks inside an agent session.** Codex gives a command a terminal if its model asks,
+and the model can type into it. So when `CODEX_THREAD_ID` (or Claude Code's `CLAUDECODE`) is
+set, `review run`, `approve`, `grant create` and `trust approve` never prompt: they refuse and
+print the command to run in your own terminal. A Codex command can't approve its own send.
+
+Committing needs Codex to write `.git` too: `git add`, `git commit` and `git switch` need your
+rules or your OK, as in any Codex session. `probes/codex_builder_loop.py` shows all of this on
+the installed Codex, without a real model.
+
 ## From a phone
+
+With Claude building, through Claude Code's remote control:
 
 1. At your desk, in the project: `claude --remote-control <name>`. The session shows up in the
    Claude app.

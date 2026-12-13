@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+import errno
 import json
 from pathlib import Path
 import sys
@@ -282,14 +283,19 @@ def cmd_roles_show(args: argparse.Namespace) -> int:
                 f"{lock.reviewer}. To switch it, run in your terminal: llmcrossreview review "
                 f"reassign {args.item} --builder {builder} --reviewer {reviewer}"
             )
+    missing = False
+    if args.check and builder is not None:
+        for ready, line in roles_mod.check_builder(builder):
+            missing |= not ready
+            _out(f"  builder {'ready' if ready else 'MISSING'}:  {line}")
     if args.check and reviewer is not None:
         for line in roles_mod.check_reviewer(git, config, reviewer, head):
-            _out(f"  ready:    {line}")
+            _out(f"  reviewer ready:  {line}")
     _out()
     _out("Change for the project:  llmcrossreview roles set --reviewer claude|codex --model M")
     _out("For one item:            llmcrossreview review prepare ITEM --reviewer claude|codex")
     _out("For one send:            llmcrossreview review run REQUEST --model M")
-    return 0
+    return 1 if missing else 0
 
 
 def cmd_roles_set(args: argparse.Namespace) -> int:
@@ -774,6 +780,24 @@ def main(argv: list[str] | None = None) -> int:
     except LLMCrossreviewError as exc:
         _err(f"FAIL: {exc}")
         return 2
+    except PermissionError as exc:  # EACCES and EPERM: a sandbox refused a write or a socket
+        _err(f"FAIL: {_refused(exc)}")
+        return 2
+    except OSError as exc:
+        if exc.errno != errno.EROFS:
+            raise
+        _err(f"FAIL: {_refused(exc)}")
+        return 2
+
+
+def _refused(exc: OSError) -> str:
+    what = f"{exc.strerror}: {exc.filename}" if exc.filename else exc.strerror
+    return (
+        f"the system refused this ({what}). If this runs in a builder's sandbox: `review run` "
+        "writes the records under .git and the approval state, and its reviewer needs the "
+        "network. For a Codex builder, add the allow rule that `llmcrossreview roles --check` "
+        "prints when you run it in your own terminal. The rest of the loop works sandboxed."
+    )
 
 
 if __name__ == "__main__":
